@@ -14,12 +14,15 @@ asalp_perception:
     project_to_rgb: true
     rgb_calibration_topic: /a300_00062/oak_d_pro_w_front/image_color/calibration
     use_distortion: true             # image_color is not rectified (rational_polynomial); check with tools/check_alignment.py
-    robot_frame: base_footprint      # z = 0 on the floor (TODO check the frame exists)
+    # A300 URDF: base_link = bottom of the chassis, floor at about z = -0.136 (wheel centre +0.029, radius 0.1651);
+    # base_footprint is at +0.165 (about 0.30 m above the floor). Same frame as Nav2; z_min wide enough for the floor
+    # at -0.14 or at 0. PROVISIONAL: check the floor height with the point cloud later.
+    robot_frame: base_link
     grid_topic: /perception/semantic_grid
     grid_resolution: 0.05
     grid_size_m: 6.0
-    robot_height: 0.80               # TODO measure: highest point of the robot incl. sensor arch [m]
-    z_min: -0.15
+    robot_height: 0.90               # URDF: top of the sensor arch +0.853 above base_link (antennas excluded); TODO measure
+    z_min: -0.30                     # floor at about -0.14 in base_link: keep floor hazards (cables)
     z_margin: 0.10
     band_step: 0.10
     band_max_cells: 300
