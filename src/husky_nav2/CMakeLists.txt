@@ -14,6 +14,7 @@ install(DIRECTORY config launch maps scripts
 install(PROGRAMS
   scripts/fixposition_remap_bridge.py
   scripts/nav2_lifecycle_up.py
+  scripts/scan_merger.py
   DESTINATION lib/${PROJECT_NAME}
 )
 ament_package()

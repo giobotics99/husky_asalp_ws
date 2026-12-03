@@ -142,6 +142,16 @@ class AsalpPerception(Node):
         from ultralytics import YOLO, YOLOE
         self.device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
         self.half = self.device.startswith("cuda")
+        if self.device.startswith("cuda"):
+            self.get_logger().info(f"detector on GPU {torch.cuda.get_device_name(0)} (fp16), torch {torch.__version__}")
+        else:
+            try:
+                torch.cuda.init()
+                why = "torch sees no CUDA device"
+            except Exception as e:      # the real reason (driver too old, no /dev/nvidia*, CPU-only wheel, ...)
+                why = str(e).splitlines()[0]
+            self.get_logger().warn(f"detector on CPU: {why} | torch {torch.__version__} built for CUDA "
+                                   f"{torch.version.cuda} (run tools/check_gpu.sh)")
         engine = path.endswith((".engine", ".onnx")) or os.path.isdir(path)
         if self.mode == "asalp":
             if not vocab_file:
