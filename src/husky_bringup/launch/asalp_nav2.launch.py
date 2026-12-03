@@ -19,6 +19,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogI
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
+from launch_ros.actions import Node
 
 
 def generate_launch_description():
@@ -38,6 +39,10 @@ def generate_launch_description():
         LogInfo(msg=['=== Husky A300 - A-SALP, perception: ', perception, ' ===']),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
             PathJoinSubstitution([nav, 'launch', 'pointcloud_to_scan.launch.py']))),
+        # the Clearpath EKF fuses sensors/ins_0/xvn/odometry_enu_nav2 (odom -> base_link): without this bridge there
+        # is no odom frame and AMCL drops every scan (same node as nav2_localization.launch.py)
+        Node(package='husky_nav2', executable='fixposition_remap_bridge.py', name='fixposition_remap_bridge',
+             output='screen', parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([nav, 'launch', 'localization.launch.py'])),
             launch_arguments=[('use_sim_time', LaunchConfiguration('use_sim_time')),
