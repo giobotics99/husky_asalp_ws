@@ -19,8 +19,10 @@ def generate_launch_description():
             description='Target frame for the laserscan'),
         DeclareLaunchArgument(
             'cloud_topic',
-            default_value='sensors/lidar3d_0/nonground_filtered',
-            description='Input pointcloud topic (relative to namespace)'),
+            default_value='sensors/lidar3d_0/pointcloud',
+            description='Input pointcloud topic (relative to namespace). Raw cloud (~7 Hz): the Clearpath '
+                        'nonground_filtered runs at ~1.5 Hz with ~2 s delay and starves AMCL; the floor is '
+                        'removed here by min_height'),
         DeclareLaunchArgument(
             'scan_topic', default_value='/scan',
             description='Output laserscan topic'),
