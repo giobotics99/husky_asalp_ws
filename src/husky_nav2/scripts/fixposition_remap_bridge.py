@@ -1,43 +1,41 @@
 #!/usr/bin/env python3
+"""Odometry input of the Clearpath EKF (odom -> base_link).
 
+The robot EKF (ekf_node) reads /a300_00062/sensors/ins_0/xvn/odometry_enu_nav2. This node fills that topic from
+  - source:=wheels       /a300_00062/platform/odom (wheel odometry): indoors, the Fixposition is not initialised
+                         without GNSS and its odometry stays still, so the robot does not move in the map;
+  - source:=fixposition  /a300_00062/sensors/ins_0/xvn/odometry_enu (outdoors, with GNSS),
+rewriting frame_id = odom and child_frame_id = base_link (REP-105).
+
+    ros2 run husky_nav2 fixposition_remap_bridge.py --ros-args -p source:=wheels
+"""
 import rclpy
-from rclpy.node import Node
 from nav_msgs.msg import Odometry
+from rclpy.node import Node
 
-# ros2 run husky_exploration fixposition_remap_bridge.py --ros-args -r __ns:=/a300_00062 -r /tf:=/a300_00062/tf -r /tf_static:=/a300_00062/tf_static
-# script per rimappare il frame_id dell’odometria di fixposition, in modo da avere il tf tree tra odom e base_link
+SOURCES = {
+    'wheels': '/a300_00062/platform/odom',
+    'fixposition': '/a300_00062/sensors/ins_0/xvn/odometry_enu',
+}
+
 
 class FixpositionRemapBridge(Node):
 
     def __init__(self):
         super().__init__('fixposition_remap_bridge')
-        
-        # Sottoscrizione al topic originale del Fixposition (coordinata ENU)
-        self.subscription = self.create_subscription(
-            Odometry,
-            '/a300_00062/sensors/ins_0/xvn/odometry_enu',
-            self.odometry_callback,
-            10
-        )
-        
-        # Pubblicazione del nuovo topic con gli header corretti per Nav2
-        self.publisher = self.create_publisher(
-            Odometry,
-            '/a300_00062/sensors/ins_0/xvn/odometry_enu_nav2',
-            10
-        )
-        self.get_logger().info('Nodo Fixposition Semantic Remap Bridge avviato con successo.')
+        source = self.declare_parameter('source', 'wheels').value
+        if source not in SOURCES:
+            raise ValueError(f"source must be one of {list(SOURCES)}, not '{source}'")
+        self.publisher = self.create_publisher(Odometry, '/a300_00062/sensors/ins_0/xvn/odometry_enu_nav2', 10)
+        self.subscription = self.create_subscription(Odometry, SOURCES[source], self.odometry_callback, 10)
+        self.get_logger().info(f"EKF odometry input: {source} ({SOURCES[source]}) -> "
+                               "/a300_00062/sensors/ins_0/xvn/odometry_enu_nav2")
 
     def odometry_callback(self, msg):
-        # Cloniamo il messaggio per non sovrascrivere la memoria originale in modo distruttivo
-        nav2_msg = msg
-        
-        # Riscrittura semantica dei campi di riferimento secondo lo standard REP-105
-        nav2_msg.header.frame_id = 'odom'
-        nav2_msg.child_frame_id = 'base_link'
-        
-        # Ripubblicazione del messaggio modificato
-        self.publisher.publish(nav2_msg)
+        msg.header.frame_id = 'odom'
+        msg.child_frame_id = 'base_link'
+        self.publisher.publish(msg)
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -48,7 +46,9 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

@@ -41,13 +41,16 @@ def generate_launch_description():
         DeclareLaunchArgument('autostart', default_value='false'),
         DeclareLaunchArgument('model', default_value='yoloe-26s-seg.pt'),
         DeclareLaunchArgument('site_vocabulary', default_value=''),
+        DeclareLaunchArgument('odom_source', default_value='wheels', choices=['wheels', 'fixposition'],
+                              description='odometry fed to the Clearpath EKF: wheels indoors, fixposition with GNSS'),
         LogInfo(msg=['=== Husky A300 - A-SALP, perception: ', perception, ' ===']),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
             PathJoinSubstitution([nav, 'launch', 'pointcloud_to_scan.launch.py']))),
         # the Clearpath EKF fuses sensors/ins_0/xvn/odometry_enu_nav2 (odom -> base_link): without this bridge there
-        # is no odom frame and AMCL drops every scan (same node as nav2_localization.launch.py)
+        # is no odom frame and AMCL drops every scan. Indoors the Fixposition is not initialised: wheels by default
         Node(package='husky_nav2', executable='fixposition_remap_bridge.py', name='fixposition_remap_bridge',
-             output='screen', parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time')}]),
+             output='screen', parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time'),
+                                           'source': LaunchConfiguration('odom_source')}]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([nav, 'launch', 'localization.launch.py'])),
             launch_arguments=[('use_sim_time', LaunchConfiguration('use_sim_time')),
