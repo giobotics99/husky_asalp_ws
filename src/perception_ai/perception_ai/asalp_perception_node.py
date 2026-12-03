@@ -19,6 +19,7 @@ At every RGB + point-cloud pair from the front OAK-D:
 import os
 import time
 
+import cv2
 import numpy as np
 import rclpy
 import yaml
@@ -101,7 +102,10 @@ class AsalpPerception(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.grid_pub = self.create_publisher(SemanticGrid, g("grid_topic"), 10)
         self.timing_pub = self.create_publisher(Float32MultiArray, "/perception/timing", 10)
-        self.debug_pub = self.create_publisher(Image, "/perception/segmented_image", 2) if g("publish_debug_image") else None
+        # debug image as JPEG at half resolution (raw 1344x1008 = 4 MB does not get through to the NUC):
+        # in rviz, Image display, topic /perception/segmented_image, transport hint "compressed"
+        self.debug_pub = (self.create_publisher(CompressedImage, "/perception/segmented_image/compressed", 2)
+                          if g("publish_debug_image") else None)
         self.viz_pub = (self.create_publisher(OccupancyGrid, g("grid_topic") + "_viz", 2)
                         if g("publish_grid_viz") else None)
 
@@ -304,8 +308,12 @@ class AsalpPerception(Node):
         tm[4] = age
         self.timing_pub.publish(Float32MultiArray(data=tm.astype(np.float32).tolist()))
         if self.debug_pub is not None and self.n_frames % 3 == 0:
-            dbg = self.bridge.cv2_to_imgmsg(res.plot(), "bgr8")
+            plot = res.plot()
+            plot = cv2.resize(plot, (plot.shape[1] // 2, plot.shape[0] // 2), interpolation=cv2.INTER_AREA)
+            dbg = CompressedImage()
             dbg.header = rgb_msg.header
+            dbg.format = "jpeg"
+            dbg.data = cv2.imencode(".jpg", plot, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
             self.debug_pub.publish(dbg)
         self.n_frames += 1
         self.t_acc += tm

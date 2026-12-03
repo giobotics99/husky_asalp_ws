@@ -48,7 +48,7 @@ ros2 launch husky_bringup asalp_nav2.launch.py perception:=asalp site_vocabulary
 ros2 launch husky_bringup asalp_nav2.launch.py perception:=closed model:=yolo26s-seg.pt map:=<mappa.yaml>
 ros2 launch husky_bringup asalp_nav2.launch.py perception:=none map:=<mappa.yaml>
 ```
-Monitoraggio: `ros2 topic hz /perception/semantic_grid`, `ros2 topic echo /perception/timing` (decode, detector, field, total, age in ms), `/perception/segmented_image` in rviz, `/a300_00062/evaluation` per i punteggi dei critici.
+Monitoraggio: `ros2 topic hz /perception/semantic_grid`, `ros2 topic echo /perception/timing` (decode, detector, field, total, age in ms), `/perception/segmented_image` in rviz (transport hint `compressed`), `/a300_00062/evaluation` per i punteggi dei critici.
 
 **Python:** il nodo usa il Python di sistema con il venv di `husky_nav2_ws` nel `PYTHONPATH` (riga del `.bashrc`). I pesi (`*.pt`, `*.engine`) non sono nel repo.
 
