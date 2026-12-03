@@ -1,0 +1,8 @@
+<library path="nav2_custom_plugins">
+  <class name="nav2_custom_plugins/CustomCritic" type="nav2_custom_plugins::CustomCritic" base_class_type="dwb_core::TrajectoryCritic">
+    <description>A-SALP semantic critic: accumulates the semantic field (salp_msgs/SemanticGrid) along every DWB candidate.</description>
+  </class>
+  <class name="SemanticCritic" type="nav2_custom_plugins::CustomCritic" base_class_type="dwb_core::TrajectoryCritic">
+    <description>Alias of nav2_custom_plugins/CustomCritic, so that a critic named SemanticCritic resolves without a .class parameter.</description>
+  </class>
+</library>

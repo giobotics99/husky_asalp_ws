@@ -1,0 +1,16 @@
+# Closed-set baseline of Table 3 (mode: closed): COCO label -> navigation class, as in the replay of Table 2
+# (beap_prep/config/class_maps/tartanground_nav.yaml, field `coco`), plus the COCO classes of the other
+# navigation classes. Labels not listed are ignored.
+coco_to_nav:
+  bed: furniture
+  bench: furniture
+  bicycle: two_wheeler
+  bus: vehicle
+  car: vehicle
+  chair: furniture
+  couch: furniture
+  dining table: furniture
+  motorcycle: two_wheeler
+  person: human
+  potted plant: natural_obstacle
+  truck: vehicle

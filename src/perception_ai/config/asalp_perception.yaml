@@ -1,0 +1,29 @@
+# A-SALP perception node on the Husky A300 (front OAK-D Pro W through the Clearpath driver).
+# Paths are set by the launch file (site_vocabulary, nav_classes, closed_class_map, model).
+asalp_perception:
+  ros__parameters:
+    mode: asalp                      # asalp | closed (COCO baseline of Table 3)
+    imgsz: 640
+    device: ""                       # "" = cuda:0 if the NVIDIA driver works, otherwise cpu
+    rgb_topic: /a300_00062/oak_d_pro_w_front/image_color/compressed
+    rgb_compressed: true
+    geometry_source: pointcloud      # organised cloud aligned with the RGB image (TODO check on the robot)
+    pointcloud_topic: /a300_00062/sensors/camera_0/pointcloud
+    robot_frame: base_footprint      # z = 0 on the floor (TODO check the frame exists)
+    grid_topic: /perception/semantic_grid
+    grid_resolution: 0.05
+    grid_size_m: 6.0
+    robot_height: 0.80               # TODO measure: highest point of the robot incl. sensor arch [m]
+    z_min: -0.15
+    z_margin: 0.10
+    band_step: 0.10
+    band_max_cells: 300
+    forward_percentile: 10.0
+    min_points: 20
+    max_points_per_instance: 5000
+    max_range: 8.0
+    sync_slop: 0.05
+    sensor_qos: false
+    tf_timeout: 0.05
+    closed_threshold: 0.40
+    publish_debug_image: true

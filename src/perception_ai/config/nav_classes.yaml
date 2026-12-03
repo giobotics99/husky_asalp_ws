@@ -1,0 +1,16 @@
+# Navigation classes shared by all sites (Table "Navigation classes" of the paper) - FROZEN, identical to
+# beap_prep/config/semantic_field.yaml, which produced Table 2. The operator only assigns each site class to one of
+# them in the viewer (field `nav` of site_vocabulary_<site>.yaml).
+#   w: criticality weight | r: clearance kept in front of the visible surface [m]
+#   half_depth: typical half depth of the class [m] (rule C: disc centred half_depth beyond the visible front,
+#               radius r + half_depth) | footprint: disc (default) or band (one disc of radius r every 0.10 m)
+nav_classes:
+  human:            {w: 100, r: 0.60, half_depth: 0.15}
+  floor_hazard:     {w: 100, r: 0.20, half_depth: 0.00, footprint: band}
+  vehicle:          {w: 80,  r: 0.50, half_depth: 0.90}
+  heavy_obstacle:   {w: 80,  r: 0.45, half_depth: 0.40}
+  two_wheeler:      {w: 60,  r: 0.45, half_depth: 0.30}
+  furniture:        {w: 50,  r: 0.35, half_depth: 0.30}
+  generic_obstacle: {w: 30,  r: 0.30, half_depth: 0.25}
+  natural_obstacle: {w: 30,  r: 0.30, half_depth: 0.25}
+  static_structure: {w: 20,  r: 0.25, half_depth: 0.15}

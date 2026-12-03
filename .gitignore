@@ -1,0 +1,49 @@
+# --- build colcon ---
+build/
+install/
+log/
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+
+# --- editor / sistema ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+
+# --- modelli (troppo grandi, si copiano a mano) ---
+*.pt
+*.ts
+*.engine
+*.onnx
+*_openvino_model/
+
+# --- dati del sito (frame e vocabolario non escono dal laboratorio) ---
+vocab/
+*.npy
+output_frames/
+mapping_frames/
+check_vocab/
+
+# --- registrazioni e risultati ---
+trials/
+*.mcap
+*.db3
+rosbag2_*/
+*.mp4
+*.log
+nav_metrics_*.csv
+*.zip
+*.tgz
+*.tar
+*.tar.gz
+
+# --- appoggio locale ---
+_to_delete/
