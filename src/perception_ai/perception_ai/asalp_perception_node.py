@@ -24,6 +24,7 @@ import rclpy
 import yaml
 from cv_bridge import CvBridge
 from geometry_msgs.msg import Pose
+from nav_msgs.msg import OccupancyGrid
 from message_filters import ApproximateTimeSynchronizer, Subscriber
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -77,6 +78,7 @@ class AsalpPerception(Node):
         P("sensor_qos", False)
         P("tf_timeout", 0.05)
         P("publish_debug_image", False)
+        P("publish_grid_viz", True)           # copy of the grid as nav_msgs/OccupancyGrid, to see it in rviz
         g = lambda k: self.get_parameter(k).value  # noqa: E731
 
         self.mode = g("mode")
@@ -100,6 +102,8 @@ class AsalpPerception(Node):
         self.grid_pub = self.create_publisher(SemanticGrid, g("grid_topic"), 10)
         self.timing_pub = self.create_publisher(Float32MultiArray, "/perception/timing", 10)
         self.debug_pub = self.create_publisher(Image, "/perception/segmented_image", 2) if g("publish_debug_image") else None
+        self.viz_pub = (self.create_publisher(OccupancyGrid, g("grid_topic") + "_viz", 2)
+                        if g("publish_grid_viz") else None)
 
         qos = qos_profile_sensor_data if g("sensor_qos") else 10
         rgb_type = CompressedImage if g("rgb_compressed") else Image
@@ -285,6 +289,15 @@ class AsalpPerception(Node):
         msg = self._empty_msg(stamp)
         msg.costs = S.ravel().tolist()                 # [gy, gx] row-major -> index gy * width + gx
         self.grid_pub.publish(msg)
+        if self.viz_pub is not None:
+            v = OccupancyGrid()
+            v.header = msg.header
+            v.info.map_load_time = stamp
+            v.info.resolution = msg.resolution
+            v.info.width, v.info.height = msg.width, msg.height
+            v.info.origin = msg.origin
+            v.data = np.clip(S, 0, 100).astype(np.int8).ravel().tolist()
+            self.viz_pub.publish(v)
         t4 = time.perf_counter()
         age = (self.get_clock().now() - Time.from_msg(stamp)).nanoseconds * 1e-6
         tm = np.array([t1 - t0, t2 - t1, t3 - t2, t4 - t0, 0.0]) * 1e3
