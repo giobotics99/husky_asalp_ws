@@ -63,8 +63,11 @@ def generate_launch_description():
                               description='Add the rear camera to /scan'),
         DeclareLaunchArgument('rear_range_min', default_value='0.6',
                               description='Rear: ignore points closer than this to base_link (robot body)'),
-        DeclareLaunchArgument('rear_range_max', default_value='4.0',
-                              description='Rear: stereo depth gets noisy beyond a few metres'),
+        DeclareLaunchArgument('rear_range_max', default_value='2.5',
+                              description='Rear: stereo depth and a small pitch error turn the far floor into '
+                                          'fake obstacles (2.5 = local costmap obstacle range)'),
+        DeclareLaunchArgument('rear_min_height', default_value='0.15',
+                              description='Rear: lowest point kept, in base_link (floor ~ -0.136)'),
 
         GroupAction([
             PushRosNamespace(NS),
@@ -75,7 +78,8 @@ def generate_launch_description():
                 {'range_min': 0.8, 'range_max': 12.0}, IfCondition(rear)),
             p2l('pointcloud_to_laserscan_rear', LaunchConfiguration('rear_cloud_topic'), '/scan_rear',
                 {'range_min': LaunchConfiguration('rear_range_min'),
-                 'range_max': LaunchConfiguration('rear_range_max')}, IfCondition(rear)),
+                 'range_max': LaunchConfiguration('rear_range_max'),
+                 'min_height': LaunchConfiguration('rear_min_height')}, IfCondition(rear)),
             Node(
                 package='husky_nav2',
                 executable='scan_merger.py',
