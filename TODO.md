@@ -222,3 +222,13 @@ Per ogni scenario (S1 cavo, S2 persona, S3 pallet), configurazione (`none`, `clo
 | Ultralytics sul robot / esito di `check_vocab` | |
 | Tempi a bordo (`/perception/timing`): detector, field, total, age | |
 | Durata della sessione nel viewer per il laboratorio | |
+
+## GPU (RTX 4060) on the robot — done 2026-12-03
+- Clearpath image had no NVIDIA driver (only `nouveau`, which fails on AD107): torch saw no CUDA.
+- Prebuilt `linux-modules-nvidia-*-6.8.0-110` no longer match the userspace on the mirrors (570/580/590/595
+  all mismatched) -> installed the **DKMS** variant, kernel untouched:
+  `nvidia-headless-580-open nvidia-utils-580` (580.196.07, `--no-install-recommends`, +dkms only).
+- Robot offline: internet borrowed from the NUC with `ssh -R 1080 robot@192.168.131.1` and
+  `apt-get -o Acquire::http::Proxy="socks5h://localhost:1080" ...` (always simulate with `-s` first).
+- Check: `nvidia-smi`, `dkms status`, `bash src/perception_ai/tools/check_gpu.sh`.
+- Do NOT `apt upgrade` the robot (1000+ pending updates, kernel included).
