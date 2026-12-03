@@ -15,8 +15,8 @@ Before launching: on the robot `docker stop app-onav-autonomy-1` (see README).
 """
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, TimerAction
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
@@ -29,11 +29,16 @@ def generate_launch_description():
     nav2_params = PythonExpression([
         "'", PathJoinSubstitution([nav, 'config', 'nav2_DWB_geometric.yaml']), "' if '", perception,
         "' == 'none' else '", PathJoinSubstitution([nav, 'config', 'nav2_DWB_asalp.yaml']), "'"])
+    lifecycle_up = TimerAction(period=5.0, actions=[Node(
+        package='husky_nav2', executable='nav2_lifecycle_up.py', name='nav2_lifecycle_up', output='screen')],
+        condition=UnlessCondition(LaunchConfiguration('autostart')))
     return LaunchDescription([
         DeclareLaunchArgument('perception', default_value='asalp', choices=['asalp', 'closed', 'none']),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('map', default_value=PathJoinSubstitution([nav, 'maps', 'my_map2.yaml'])),
-        DeclareLaunchArgument('autostart', default_value='true'),
+        # autostart false: on the A300 the first lifecycle response of a node is often lost and
+        # nav2_lifecycle_manager waits forever; nav2_lifecycle_up.py does the bringup with retries instead
+        DeclareLaunchArgument('autostart', default_value='false'),
         DeclareLaunchArgument('model', default_value='yoloe-26s-seg.pt'),
         DeclareLaunchArgument('site_vocabulary', default_value=''),
         LogInfo(msg=['=== Husky A300 - A-SALP, perception: ', perception, ' ===']),
@@ -58,4 +63,5 @@ def generate_launch_description():
             launch_arguments=[('use_sim_time', LaunchConfiguration('use_sim_time')),
                               ('autostart', LaunchConfiguration('autostart')),
                               ('params_file', nav2_params)]),
+        lifecycle_up,
     ])
