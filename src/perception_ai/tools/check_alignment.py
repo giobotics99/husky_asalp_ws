@@ -7,6 +7,8 @@ coloured by distance (red = near, blue = far) over the image:
   2. projection without distortion (pinhole K);
   3. projection with distortion (K + rational_polynomial d) -> what the node does with project_to_rgb: true.
 The right panel is good if the colour edges follow the object edges (person, chair legs, a box on the floor).
+Edge score: the depth edges of the cloud (jumps > 0.3 m) projected on the image must land on image edges (Canny):
+the panel with the highest score is the right one; the chance level is printed for comparison.
 
     source ~/husky_asalp_ws/install/setup.bash
     python3 ~/husky_asalp_ws/src/perception_ai/tools/check_alignment.py --out ~/asalp/check_alignment.png
@@ -69,6 +71,8 @@ def main():
     ap.add_argument("--out", default=os.path.expanduser("~/asalp/check_alignment.png"))
     ap.add_argument("--seconds", type=float, default=5.0)
     ap.add_argument("--step", type=int, default=2, help="draw one cloud point every STEP rows and columns")
+    ap.add_argument("--jump", type=float, default=0.3, help="depth jump between neighbouring points = 3D edge [m]")
+    ap.add_argument("--tol", type=int, default=4, help="tolerance around the image edges [px]")
     a = ap.parse_args()
 
     rclpy.init(args=["--ros-args", "-r", f"/tf:={NS}/tf", "-r", f"/tf_static:={NS}/tf_static"])
@@ -104,15 +108,44 @@ def main():
     d = np.linalg.norm(P, axis=1)
     print(f"valid cloud points drawn: {len(P)} (distance median {np.median(d):.2f} m)")
 
+    # edge score: 3D depth edges of the cloud (front side of a jump > --jump m between neighbours) projected on the
+    # image must land on image edges (Canny, widened by --tol px). chance = share of the image covered by edges.
+    full = cloud_xyz(cl)
+    dd = np.linalg.norm(full, axis=2)
+    gi, gj = np.indices(dd.shape)
+    E, Ei, Ej = [], [], []
+    for sl0, sl1 in (((slice(None), slice(None, -1)), (slice(None), slice(1, None))),
+                     ((slice(None, -1), slice(None)), (slice(1, None), slice(None)))):
+        a0, a1 = dd[sl0], dd[sl1]
+        jump = np.isfinite(a0) & np.isfinite(a1) & (np.abs(a0 - a1) > a.jump)
+        near0 = (a0 <= a1)[jump]                       # keep the front point of each jump
+        for arr, out in ((full, E), (gi, Ei), (gj, Ej)):
+            out.append(np.where(near0[:, None] if arr.ndim == 3 else near0, arr[sl0][jump], arr[sl1][jump]))
+    E, Ei, Ej = np.concatenate(E), np.concatenate(Ei), np.concatenate(Ej)
+    gray = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    edges = cv2.dilate(cv2.Canny(gray, 40, 120), np.ones((2 * a.tol + 1, 2 * a.tol + 1), np.uint8)) > 0
+    print(f"depth edge points: {len(E)} | image covered by edges (chance level): {edges.mean() * 100:.0f}%")
+
+    def score(u, v, inside):
+        return edges[v[inside], u[inside]].mean() * 100 if inside.any() else float("nan")
+
     panels = [draw(img, (gu * W / cl.width).astype(int), (gv * H / cl.height).astype(int), d, "1 proportional")]
+    up, vp = (Ej * W / cl.width).astype(int), (Ei * H / cl.height).astype(int)
+    print(f"1 proportional: edge score {score(up, vp, np.ones(len(up), bool)):.0f}%")
     for dist, title in ((False, "2 projection, no distortion"), (True, "3 projection + distortion")):
-        u, v, inside = Projector(c, W, H, dist).project(P @ R.T + t)
-        print(f"{title}: {inside.mean() * 100:.0f}% of the points fall inside the image")
+        pr = Projector(c, W, H, dist)
+        u, v, inside = pr.project(P @ R.T + t)
+        ue, ve, ie = pr.project(E @ R.T + t)
+        print(f"{title}: {inside.mean() * 100:.0f}% of the points inside the image, edge score {score(ue, ve, ie):.0f}%")
         panels.append(draw(img, u[inside], v[inside], d[inside], title))
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    base = os.path.splitext(a.out)[0]
     cv2.imwrite(a.out, cv2.resize(np.hstack(panels), None, fx=0.5, fy=0.5))
-    cv2.imwrite(os.path.splitext(a.out)[0] + "_rgb.png", img)
-    print(f"saved {a.out} (and the plain image *_rgb.png)")
+    for k, p in enumerate(panels, 1):
+        cv2.imwrite(f"{base}_{k}.png", p)                # full resolution, to zoom in
+    cv2.imwrite(base + "_rgb.png", img)
+    print(f"saved {a.out}, the panels at full resolution {base}_1/2/3.png and the plain image {base}_rgb.png")
+    print("the panel with the highest edge score is the right one (well above the chance level)")
     n.destroy_node()
     rclpy.shutdown()
 
