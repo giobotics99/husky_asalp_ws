@@ -7,8 +7,13 @@ asalp_perception:
     device: ""                       # "" = cuda:0 if the NVIDIA driver works, otherwise cpu
     rgb_topic: /a300_00062/oak_d_pro_w_front/image_color/compressed
     rgb_compressed: true
-    geometry_source: pointcloud      # organised cloud aligned with the RGB image (TODO check on the robot)
-    pointcloud_topic: /a300_00062/sensors/camera_0/pointcloud
+    geometry_source: pointcloud
+    pointcloud_topic: /a300_00062/sensors/camera_0/pointcloud   # 320x200 in oak_d_pro_w_front_right_optical
+    # The cloud is NOT pixel-aligned with the RGB image (1344x1008, other camera and aspect ratio): every point is
+    # moved to the RGB frame (static TF) and projected with the RGB calibration (foxglove CameraCalibration).
+    project_to_rgb: true
+    rgb_calibration_topic: /a300_00062/oak_d_pro_w_front/image_color/calibration
+    use_distortion: true             # image_color is not rectified (rational_polynomial); check with tools/check_alignment.py
     robot_frame: base_footprint      # z = 0 on the floor (TODO check the frame exists)
     grid_topic: /perception/semantic_grid
     grid_resolution: 0.05
@@ -22,7 +27,7 @@ asalp_perception:
     min_points: 20
     max_points_per_instance: 5000
     max_range: 8.0
-    sync_slop: 0.05
+    sync_slop: 0.07                  # rgb 4.8 Hz, cloud 7.4 Hz: nearest cloud measured within 43 ms
     sensor_qos: false
     tf_timeout: 0.05
     closed_threshold: 0.40

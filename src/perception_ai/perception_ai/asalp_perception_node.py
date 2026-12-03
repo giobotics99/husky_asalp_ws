@@ -6,8 +6,11 @@ At every RGB + point-cloud pair from the front OAK-D:
      thresholds, navigation classes) -- `mode: asalp`; or a closed-set YOLO-seg with COCO labels mapped to the
      navigation classes -- `mode: closed` (baseline of Table 3). A TensorRT .engine exported with
      tools/export_engine.py (vocabulary baked in) is loaded the same way;
-  2. instance masks (at image resolution) -> points of the organised point cloud (or of the aligned depth image)
-     -> robot frame with the TF AT THE IMAGE STAMP;
+  2. instance masks (at image resolution) -> points of the point cloud: with `project_to_rgb` every cloud point is
+     moved to the RGB optical frame (static TF) and projected with the RGB calibration (K + distortion), and the
+     mask selects the points that fall inside it (the A300 cloud is in the right mono frame, 320x200 16:10, the
+     RGB image is 1344x1008 4:3); otherwise the organised cloud (or the aligned depth image) is assumed pixel-aligned
+     with the image. Points -> robot frame with the TF AT THE IMAGE STAMP;
   3. semantic field exactly as in the paper (perception_ai/asalp_field.py): height filter, disc (rule C) or band
      footprint, weight of the navigation class, max merge;
   4. publishes salp_msgs/SemanticGrid (robot frame, image stamp, costs[gy * width + gx]) for the SemanticCritic,
@@ -32,26 +35,7 @@ from std_msgs.msg import Float32MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from perception_ai.asalp_field import FieldBuilder, NavClasses, load_site_vocabulary, set_vocabulary
-
-
-def quat_to_R(q):
-    x, y, z, w = q.x, q.y, q.z, q.w
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
-
-
-def cloud_xyz(msg):
-    """Organised PointCloud2 -> (H, W, 3) float32 (NaN where invalid), whatever the point step."""
-    off = {f.name: f.offset for f in msg.fields}
-    if not {"x", "y", "z"} <= off.keys():
-        raise ValueError("point cloud without x, y, z")
-    n = msg.width * msg.height
-    buf = np.frombuffer(msg.data, np.uint8)
-    xyz = np.empty((n, 3), np.float32)
-    for k, c in enumerate("xyz"):
-        xyz[:, k] = np.ndarray((n,), np.float32, buf, off[c], (msg.point_step,))
-    return xyz.reshape(msg.height, msg.width, 3)
+from perception_ai.projection import Projector, calib_from_msg, cloud_xyz, subscribe_calibration, tf_to_Rt
 
 
 class AsalpPerception(Node):
@@ -72,6 +56,9 @@ class AsalpPerception(Node):
         P("pointcloud_topic", "/a300_00062/sensors/camera_0/pointcloud")
         P("depth_topic", "")
         P("camera_info_topic", "")
+        P("project_to_rgb", False)            # project the cloud into the RGB image (cloud not pixel-aligned)
+        P("rgb_calibration_topic", "/a300_00062/oak_d_pro_w_front/image_color/calibration")
+        P("use_distortion", True)             # the RGB image is not rectified
         P("depth_scale", 0.001)               # depth image units -> m (uint16 mm)
         P("robot_frame", "base_footprint")    # z = 0 on the floor: required by the height filter
         P("grid_topic", "/perception/semantic_grid")
@@ -128,9 +115,17 @@ class AsalpPerception(Node):
             self.create_subscription(CameraInfo, g("camera_info_topic"), self._on_info, 10)
         self.sync = ApproximateTimeSynchronizer([rgb_sub, geo_sub], 5, float(g("sync_slop")))
         self.sync.registerCallback(self._on_frame)
+        self.project = self.geom == "pointcloud" and bool(g("project_to_rgb"))
+        self.use_distortion = bool(g("use_distortion"))
+        self.calib, self.projector, self.R_rgb = None, None, None
+        if self.project:
+            topic = g("rgb_calibration_topic")
+            self._calib_timer = self.create_timer(
+                1.0, lambda: subscribe_calibration(self, topic, self._on_calib) and self._calib_timer.cancel())
         self.n_frames, self.n_tf_fallback, self.t_acc = 0, 0, np.zeros(5)
         self.get_logger().info(f"A-SALP perception ready: mode={self.mode} model={g('model')} classes={len(self.thr)} "
-                               f"rgb={g('rgb_topic')} geometry={self.geom} frame={self.robot_frame} "
+                               f"rgb={g('rgb_topic')} geometry={self.geom}{' projected to rgb' if self.project else ''} "
+                               f"frame={self.robot_frame} "
                                f"grid={self.field.n}x{self.field.n}@{self.field.res} m")
 
     # ------------------------------------------------------------------ model
@@ -171,6 +166,33 @@ class AsalpPerception(Node):
     def _on_info(self, msg):
         k = msg.k
         self.K = (k[0], k[4], k[2], k[5])
+
+    def _on_calib(self, msg):
+        c = calib_from_msg(msg)
+        if self.calib is None:
+            self.get_logger().info(f"RGB calibration: frame {c['frame']} {c['w']}x{c['h']} {c['model']} "
+                                   f"fx {c['K'][0, 0]:.1f} fy {c['K'][1, 1]:.1f} cx {c['K'][0, 2]:.1f} "
+                                   f"cy {c['K'][1, 2]:.1f} distortion {'on' if self.use_distortion else 'off'}")
+        self.calib = c
+
+    def _cloud_in_rgb(self, geo_msg, rgb_frame, h, w):
+        """-> P (N, 3) valid cloud points in the sensor frame, and u, v pixels of the RGB image they fall on."""
+        if self.calib is None:
+            raise ValueError("no RGB calibration yet")
+        if self.projector is None or (self.projector.w, self.projector.h) != (w, h):
+            self.projector = Projector(self.calib, w, h, self.use_distortion)
+            if self.projector.aspect_warning:
+                self.get_logger().warn(f"RGB calibration {self.calib['w']}x{self.calib['h']} has another aspect "
+                                       f"ratio than the image {w}x{h}: projection may be wrong")
+        P = cloud_xyz(geo_msg).reshape(-1, 3)
+        P = P[np.isfinite(P).all(1)]
+        P = P[np.linalg.norm(P, axis=1) <= self.max_range]
+        if self.R_rgb is None:                    # camera -> camera is static
+            tr = self.tf_buffer.lookup_transform(rgb_frame, geo_msg.header.frame_id, Time(), self.tf_timeout)
+            self.R_rgb = tf_to_Rt(tr)
+        R, t = self.R_rgb
+        u, v, ok = self.projector.project(P @ R.T + t)
+        return P[ok], u[ok], v[ok]
 
     # ------------------------------------------------------------------ frame
     def _points_image(self, geo_msg, h, w):
@@ -222,24 +244,35 @@ class AsalpPerception(Node):
                     keep.append((i, self.nav_of[name]))
             if keep:
                 try:
-                    xyz, sensor_frame = self._points_image(geo_msg, img.shape[0], img.shape[1])
+                    if self.project:
+                        Pc, pu, pv = self._cloud_in_rgb(geo_msg, rgb_msg.header.frame_id or self.calib["frame"],
+                                                        img.shape[0], img.shape[1])
+                        xyz, sensor_frame = Pc, geo_msg.header.frame_id
+                    else:
+                        xyz, sensor_frame = self._points_image(geo_msg, img.shape[0], img.shape[1])
                     R, t = self._tf(sensor_frame, stamp)
                 except (ValueError, TransformException) as e:
                     self.get_logger().warn(f"frame skipped: {e}", throttle_duration_sec=5.0)
                     xyz = None
                 if xyz is not None:
                     masks = res.masks.data.cpu().numpy() > 0.5          # (N, H_img, W_img), retina masks
-                    Hg, Wg = xyz.shape[:2]
-                    if masks.shape[1:] != (Hg, Wg):                     # point cloud at another resolution
-                        vi = (np.arange(Hg) * masks.shape[1] / Hg).astype(int)
-                        ui = (np.arange(Wg) * masks.shape[2] / Wg).astype(int)
-                    else:
-                        vi = ui = None
+                    vi = ui = None
+                    if not self.project:
+                        Hg, Wg = xyz.shape[:2]
+                        if masks.shape[1:] != (Hg, Wg):                 # point cloud at another resolution
+                            vi = (np.arange(Hg) * masks.shape[1] / Hg).astype(int)
+                            ui = (np.arange(Wg) * masks.shape[2] / Wg).astype(int)
+                    elif masks.shape[1:] != img.shape[:2]:              # masks not at image resolution
+                        pv = (pv * masks.shape[1] / img.shape[0]).astype(int)
+                        pu = (pu * masks.shape[2] / img.shape[1]).astype(int)
                     cam_xy = (float(t[0]), float(t[1]))
                     for i, nav in keep:
-                        m = masks[i] if vi is None else masks[i][np.ix_(vi, ui)]
-                        pts = xyz[m]
-                        pts = pts[np.isfinite(pts).all(1)]
+                        if self.project:
+                            pts = xyz[masks[i][pv, pu]]
+                        else:
+                            m = masks[i] if vi is None else masks[i][np.ix_(vi, ui)]
+                            pts = xyz[m]
+                            pts = pts[np.isfinite(pts).all(1)]
                         if len(pts) > self.max_pts:
                             pts = pts[np.linspace(0, len(pts) - 1, self.max_pts).astype(int)]
                         if not len(pts):
@@ -276,8 +309,7 @@ class AsalpPerception(Node):
         except TransformException:
             self.n_tf_fallback += 1
             tr = self.tf_buffer.lookup_transform(self.robot_frame, sensor_frame, Time())
-        q, p = tr.transform.rotation, tr.transform.translation
-        return quat_to_R(q), np.array([p.x, p.y, p.z])
+        return tf_to_Rt(tr)
 
 
 def main(args=None):

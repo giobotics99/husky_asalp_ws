@@ -89,6 +89,13 @@ Convenzioni:
 - **Se `height == 1`** (non organizzata), o se l'inquadratura della nuvola è diversa dall'RGB, le maschere non si possono applicare pixel per pixel. Alternativa già prevista nel nodo: `geometry_source: depth` con un'immagine di profondità **allineata all'RGB** e il suo `camera_info`. Incollami cosa trovi e la configuriamo.
 - **Controllo visivo**, da fare al passo 2.3: in rviz, la griglia semantica deve cadere sopra gli oggetti veri.
 
+**Trovato sul robot:** nuvola organizzata 320×200 (16:10) nel frame `oak_d_pro_w_front_right_optical` (camera mono destra), RGB 1344×1008 (4:3) in `oak_d_pro_w_front_rgb_optical`, 3.7 cm più in là. **Non sono allineate pixel per pixel**, e non c'è un'immagine di profondità. Il nodo quindi proietta ogni punto della nuvola nell'immagine RGB (`project_to_rgb: true`) con il TF tra le due camere e la calibrazione RGB (`image_color/calibration`, `foxglove_msgs/CameraCalibration`, `rational_polynomial`, fx≈808).
+- [ ] [ROBOT] Controlla la proiezione: mettiti davanti alla camera (o metti una scatola a terra) e lancia
+  ```bash
+  python3 ~/husky_asalp_ws/src/perception_ai/tools/check_alignment.py --out ~/asalp/check_alignment.png
+  ```
+  Copia il PNG sul NUC (`scp robot@192.168.131.1:~/asalp/check_alignment*.png .`) e guardalo. Tre pannelli, punti colorati per distanza (rosso vicino, blu lontano): 1 = vecchio abbinamento in proporzione, 2 = proiezione senza distorsione, 3 = proiezione con distorsione (quella usata dal nodo). **Nel pannello 3 i bordi dei colori devono seguire i bordi degli oggetti.** Se il 2 è migliore del 3, metti `use_distortion: false` in `asalp_perception.yaml`.
+
 ### 1.3 Frame del robot e altezza
 - [ ] [ROBOT]
   ```bash
@@ -205,9 +212,9 @@ Per ogni scenario (S1 cavo, S2 persona, S3 pallet), configurazione (`none`, `clo
 ## Valori da annotare (servono nel paper)
 | Voce | Valore |
 |---|---|
-| Frequenza camera RGB / nuvola | |
-| Risoluzione RGB / nuvola, nuvola organizzata? | |
-| `frame_id` della camera, altezza della camera | |
+| Frequenza camera RGB / nuvola | 4.8 Hz / 7.4 Hz (coppie entro 43 ms) |
+| Risoluzione RGB / nuvola, nuvola organizzata? | 1344×1008 / 320×200, organizzata, frame diversi (proiezione) |
+| `frame_id` della camera, altezza della camera | RGB `oak_d_pro_w_front_rgb_optical`, nuvola `oak_d_pro_w_front_right_optical`; altezza: |
 | Altezza massima del robot (`robot_height`) | |
 | Frame a quota pavimento | |
 | Diametro/altezza del cavo di S1 | |
