@@ -18,7 +18,13 @@ asalp_perception:
     # base_footprint is at +0.165 (about 0.30 m above the floor). Same frame as Nav2; z_min wide enough for the floor
     # at -0.14 or at 0. PROVISIONAL: check the floor height with the point cloud later.
     robot_frame: base_link
+    self_box: [-0.545, 0.545, -0.40, 0.40]   # robot body in base_link (footprint +5 cm): points inside are dropped
+    grid_frame: odom                 # grid axes fixed in the world (like the local costmap); '' = robot frame
     grid_topic: /perception/semantic_grid
+    # short-term memory (asalp_field.GridMemory): 0 = per-frame field (paper); e.g. 8.0 = static classes persist 8 s
+    # in the odom grid (the camera loses floor hazards ~1 m before the bumper). Set from the launch: memory_s:=8.0
+    memory_s: 0.0
+    memory_classes: [floor_hazard, heavy_obstacle, furniture, generic_obstacle, natural_obstacle, static_structure]
     grid_resolution: 0.05
     grid_size_m: 6.0
     robot_height: 0.90               # URDF: top of the sensor arch +0.853 above base_link (antennas excluded); TODO measure

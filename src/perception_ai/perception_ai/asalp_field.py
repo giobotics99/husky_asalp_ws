@@ -11,8 +11,13 @@ Same model as the paper and as beap_prep/beap/semantic_field.py (the code behind
 Rasterised in one vectorised NumPy operation per instance (all discs of a band at once), with the same rule as
 beap: a cell is covered if the distance from its centre to a disc centre is <= the radius.
 
-Grid layout = what nav2_custom_plugins/CustomCritic reads: costs[gy * width + gx], gx along +x (forward),
-gy along +y (left), origin = (-size/2, -size/2) in the robot frame, row-major.
+Grid layout = what nav2_custom_plugins/CustomCritic reads: costs[gy * width + gx], row-major, gx along +x and gy
+along +y of the GRID frame, origin = lower-left corner of the grid in that frame.
+  * grid frame = robot frame (default): origin (-size/2, -size/2), the grid turns with the robot;
+  * grid frame = odom (set_grid_pose): every footprint is still computed in the ROBOT frame (height filter, rule C,
+    bands: same field), only the disc centres are moved to odom with the robot pose at the image stamp. Discs are
+    circles, so the field is the same up to the cell rounding; the grid axes stay fixed in the world (like the
+    rolling local costmap) and the origin follows the robot, snapped to the cell size.
 """
 from __future__ import annotations
 
@@ -43,6 +48,7 @@ class FieldBuilder:
         self.res = float(resolution)
         self.n = int(round(size_m / self.res))
         self.origin = -self.n * self.res / 2.0          # same value for x and y (square grid centred on the robot)
+        self.set_grid_pose()
         self.z_lo = float(z_min)
         self.z_hi = float(robot_height) + float(z_margin)
         self.band_step = float(band_step)
@@ -51,26 +57,43 @@ class FieldBuilder:
         self.min_pts = int(min_points)
 
     # ------------------------------------------------------------------ helpers
+    def set_grid_pose(self, x=0.0, y=0.0, yaw=0.0):
+        """Pose of the robot in the grid frame at the image stamp (identity = grid in the robot frame).
+        Returns the grid origin (ox, oy): robot-centred, snapped to the cell size so that cells do not shift
+        between frames."""
+        self._c, self._s, self._tx, self._ty = math.cos(yaw), math.sin(yaw), float(x), float(y)
+        if x == 0.0 and y == 0.0 and yaw == 0.0:
+            self.ox = self.oy = self.origin
+        else:
+            self.ox = math.floor((x + self.origin) / self.res) * self.res
+            self.oy = math.floor((y + self.origin) / self.res) * self.res
+        return self.ox, self.oy
+
     def empty(self):
         return np.zeros((self.n, self.n), np.float32)   # [gy, gx]
 
     def _to_px(self, x, y):
-        return (np.floor((np.asarray(x) - self.origin) / self.res).astype(np.int32),
-                np.floor((np.asarray(y) - self.origin) / self.res).astype(np.int32))
+        """Robot frame (m) -> grid cells."""
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        X = self._c * x - self._s * y + self._tx
+        Y = self._s * x + self._c * y + self._ty
+        return (np.floor((X - self.ox) / self.res).astype(np.int32),
+                np.floor((Y - self.oy) / self.res).astype(np.int32))
 
     def _stamp(self, S, cx, cy, radius, w):
         """Discs of `radius` centred at (cx[k], cy[k]) (robot frame, m), weight w, merged into S by maximum.
-        Exact cell-centre rule, all discs in one vectorised step."""
+        Exact cell-centre rule, all discs in one vectorised step. Centres are moved to the grid frame first."""
         cx = np.atleast_1d(np.asarray(cx, float)); cy = np.atleast_1d(np.asarray(cy, float))
+        cx, cy = self._c * cx - self._s * cy + self._tx, self._s * cx + self._c * cy + self._ty
         rc = int(math.ceil(radius / self.res)) + 1
         off = np.arange(-rc, rc + 1)
         ox, oy = np.meshgrid(off, off, indexing="xy")
         ox, oy = ox.ravel()[None, :], oy.ravel()[None, :]
-        gx0 = np.floor((cx - self.origin) / self.res).astype(np.int64)[:, None]
-        gy0 = np.floor((cy - self.origin) / self.res).astype(np.int64)[:, None]
+        gx0 = np.floor((cx - self.ox) / self.res).astype(np.int64)[:, None]
+        gy0 = np.floor((cy - self.oy) / self.res).astype(np.int64)[:, None]
         gx, gy = gx0 + ox, gy0 + oy
-        px = self.origin + (gx + 0.5) * self.res
-        py = self.origin + (gy + 0.5) * self.res
+        px = self.ox + (gx + 0.5) * self.res
+        py = self.oy + (gy + 0.5) * self.res
         keep = ((px - cx[:, None]) ** 2 + (py - cy[:, None]) ** 2 <= radius * radius) & \
             (gx >= 0) & (gx < self.n) & (gy >= 0) & (gy < self.n)
         if not keep.any():
@@ -117,6 +140,54 @@ class FieldBuilder:
         if not self._stamp(S, fx, fy, self.nav.r[nav] + h, w):
             return None
         return "disc"
+
+
+class GridMemory:
+    """Short-term memory of the field (OFF by default, memory_s = 0): the per-frame field of the paper plus a
+    persistence of `hold_s` seconds for the cells of STATIC classes.
+
+    Why: the front camera sees the floor only from ~1 m in front of the bumper (measured 2026-12-04 with the orange
+    cable), while the DWB critic scores poses within ~0.7 m of the robot centre (sim_time 2.8 s at 0.25 m/s). With a
+    per-frame field a floor hazard leaves the field before the controller reaches it, so the critic never sees it.
+
+    How: only in a world-fixed grid frame (odom), where a cell is a fixed place on the floor. Every cell stamped by a
+    static class in this frame is stored with its weight and the image stamp; at each frame the stored cells younger
+    than `hold_s` are merged into the field by maximum (same rule as the instances), older ones are dropped. A cell
+    seen again is refreshed. Persons (and other moving classes) are never stored: they stay per-frame, no ghosts.
+    Cells are keyed by their absolute index (origin / resolution + cell), so they do not move when the grid origin
+    follows the robot (the origin is snapped to the cell size by FieldBuilder.set_grid_pose)."""
+
+    def __init__(self, resolution, hold_s):
+        self.res = float(resolution)
+        self.hold = float(hold_s)
+        self.cells = {}          # (ix, iy) absolute cell -> (weight, stamp [s])
+        self.t_last = None
+
+    def update(self, Ss, ox, oy, t):
+        """Ss: [gy, gx] field of the static classes of this frame, grid origin (ox, oy), image stamp t [s]."""
+        if self.t_last is not None and t < self.t_last - 1.0:   # clock jumped back (bag replay, restart): forget
+            self.cells.clear()
+        self.t_last = t
+        gy, gx = np.nonzero(Ss)
+        if len(gx):
+            bx, by = int(round(ox / self.res)), int(round(oy / self.res))
+            for ix, iy, w in zip((gx + bx).tolist(), (gy + by).tolist(), Ss[gy, gx].tolist()):
+                self.cells[(ix, iy)] = (w, t)
+        self.cells = {k: v for k, v in self.cells.items() if t - v[1] <= self.hold}
+
+    def paint(self, S, ox, oy):
+        """Merges the remembered cells into S (in place, element-wise maximum). Returns how many fall in the grid."""
+        if not self.cells:
+            return 0
+        n = S.shape[0]
+        bx, by = int(round(ox / self.res)), int(round(oy / self.res))
+        k = np.array(list(self.cells.keys()), np.int64)
+        w = np.array([v[0] for v in self.cells.values()], np.float32)
+        gx, gy = k[:, 0] - bx, k[:, 1] - by
+        inside = (gx >= 0) & (gx < n) & (gy >= 0) & (gy < n)
+        gx, gy, w = gx[inside], gy[inside], w[inside]
+        S[gy, gx] = np.maximum(S[gy, gx], w)
+        return int(inside.sum())
 
 
 def load_site_vocabulary(path):

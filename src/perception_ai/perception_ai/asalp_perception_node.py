@@ -13,9 +13,13 @@ At every RGB + point-cloud pair from the front OAK-D:
      with the image. Points -> robot frame with the TF AT THE IMAGE STAMP;
   3. semantic field exactly as in the paper (perception_ai/asalp_field.py): height filter, disc (rule C) or band
      footprint, weight of the navigation class, max merge;
-  4. publishes salp_msgs/SemanticGrid (robot frame, image stamp, costs[gy * width + gx]) for the SemanticCritic,
+  4. publishes salp_msgs/SemanticGrid (image stamp, costs[gy * width + gx]) for the SemanticCritic, in
+     `grid_frame`: the robot frame (grid turning with the robot) or odom (axes fixed in the world, origin following
+     the robot, like the rolling local costmap; the field itself is still computed in the robot frame). The
+     critic reads header.frame_id and moves the trajectories into it, so it works with both;
      and perception/timing = [decode, detector, field, total, age] in ms (age = publish time - image stamp).
 """
+import math
 import os
 import time
 
@@ -36,7 +40,7 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 from std_msgs.msg import Float32MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from perception_ai.asalp_field import FieldBuilder, NavClasses, load_site_vocabulary, set_vocabulary
+from perception_ai.asalp_field import FieldBuilder, GridMemory, NavClasses, load_site_vocabulary, set_vocabulary
 from perception_ai.projection import Projector, calib_from_msg, cloud_xyz, subscribe_calibration, tf_to_Rt
 
 
@@ -63,6 +67,7 @@ class AsalpPerception(Node):
         P("use_distortion", True)             # the RGB image is not rectified
         P("depth_scale", 0.001)               # depth image units -> m (uint16 mm)
         P("robot_frame", "base_footprint")    # z = 0 on the floor: required by the height filter
+        P("grid_frame", "")                   # '' = robot_frame; 'odom' = grid fixed in the world (see asalp_field)
         P("grid_topic", "/perception/semantic_grid")
         P("grid_resolution", 0.05)
         P("grid_size_m", 6.0)
@@ -75,11 +80,19 @@ class AsalpPerception(Node):
         P("min_points", 20)
         P("max_points_per_instance", 5000)
         P("max_range", 8.0)
+        # robot body in robot_frame [x_min, x_max, y_min, y_max] (A300 footprint +5 cm): points inside are the
+        # robot itself (bumper, wheels, arch seen by the camera) and never go into the grid
+        P("self_box", [-0.545, 0.545, -0.40, 0.40])
         P("sync_slop", 0.05)
         P("sensor_qos", False)
         P("tf_timeout", 0.05)
         P("publish_debug_image", False)
         P("publish_grid_viz", True)           # copy of the grid as nav_msgs/OccupancyGrid, to see it in rviz
+        # short-term memory of the field (asalp_field.GridMemory): 0 = per-frame field of the paper (default);
+        # > 0 = cells of the static classes below persist for memory_s seconds (needs grid_frame odom)
+        P("memory_s", 0.0)
+        P("memory_classes", ["floor_hazard", "heavy_obstacle", "furniture", "generic_obstacle", "natural_obstacle",
+                             "static_structure"])
         g = lambda k: self.get_parameter(k).value  # noqa: E731
 
         self.mode = g("mode")
@@ -93,7 +106,16 @@ class AsalpPerception(Node):
                                   g("min_points"))
         self.max_pts = int(g("max_points_per_instance"))
         self.max_range = float(g("max_range"))
+        self.self_box = [float(v) for v in g("self_box")]
         self.robot_frame = g("robot_frame")
+        self.grid_frame = g("grid_frame") or self.robot_frame
+        self.memory = None
+        if float(g("memory_s")) > 0.0:
+            if self.grid_frame == self.robot_frame:
+                self.get_logger().warn("memory_s > 0 needs a world-fixed grid_frame (odom): memory OFF")
+            else:
+                self.memory = GridMemory(g("grid_resolution"), float(g("memory_s")))
+        self.mem_classes = set(g("memory_classes"))
         self.tf_timeout = Duration(seconds=float(g("tf_timeout")))
         self.imgsz = int(g("imgsz"))
         self._load_model(g("model"), g("device"), g("site_vocabulary"), g("closed_class_map"), g("closed_threshold"))
@@ -131,6 +153,10 @@ class AsalpPerception(Node):
             self._calib_timer = self.create_timer(
                 1.0, lambda: subscribe_calibration(self, topic, self._on_calib) and self._calib_timer.cancel())
         self.n_frames, self.n_tf_fallback, self.t_acc = 0, 0, np.zeros(5)
+        self.n_grid_latest = 0
+        self.n_mem = 0
+        self.get_logger().info(f"semantic grid in frame {self.grid_frame} | memory " + (
+            f"{self.memory.hold:g} s for {sorted(self.mem_classes)}" if self.memory else "OFF (per-frame field)"))
         self.get_logger().info(f"A-SALP perception ready: mode={self.mode} model={g('model')} classes={len(self.thr)} "
                                f"rgb={g('rgb_topic')} geometry={self.geom}{' projected to rgb' if self.project else ''} "
                                f"frame={self.robot_frame} "
@@ -162,6 +188,11 @@ class AsalpPerception(Node):
             else:
                 self.model = YOLOE(path)
                 set_vocabulary(self.model, classes)
+                if self.half:
+                    # YOLOE .pt with a site vocabulary in fp16 crashes in ultralytics 8.4.22 at the first detection
+                    # (process_mask_native: Half mask coefficients x float protos) -> run it in fp32
+                    self.half = False
+                    self.get_logger().info("YOLOE with site vocabulary: detector in fp32 (fp16 mask bug)")
             self.thr = {c["name"]: c["threshold"] for c in classes}
             self.nav_of = {c["name"]: c["nav"] for c in classes}
             self.get_logger().info(f"site vocabulary {voc.get('site')} (sha1 {voc.get('sha1')}): " + ", ".join(
@@ -235,11 +266,11 @@ class AsalpPerception(Node):
     def _empty_msg(self, stamp):
         m = SemanticGrid()
         m.header.stamp = stamp
-        m.header.frame_id = self.robot_frame
+        m.header.frame_id = self.grid_frame
         m.resolution = float(self.field.res)
         m.width = m.height = self.field.n
         m.origin = Pose()
-        m.origin.position.x = m.origin.position.y = float(self.field.origin)
+        m.origin.position.x, m.origin.position.y = float(self.field.ox), float(self.field.oy)
         m.origin.orientation.w = 1.0
         return m
 
@@ -252,7 +283,16 @@ class AsalpPerception(Node):
         res = self.model.predict(img, imgsz=self.imgsz, conf=self.conf, device=self.device, half=self.half,
                                  verbose=False, retina_masks=True)[0]
         t2 = time.perf_counter()
+        if self.grid_frame != self.robot_frame:     # robot pose in the grid frame at the image stamp
+            try:
+                Rg, tg = self._grid_pose(stamp)
+            except TransformException as e:
+                self.get_logger().warn(f"no {self.grid_frame} <- {self.robot_frame} TF, frame skipped: {e}",
+                                       throttle_duration_sec=5.0)
+                return
+            self.field.set_grid_pose(tg[0], tg[1], math.atan2(Rg[1, 0], Rg[0, 0]))
         S = self.field.empty()
+        Ss = self.field.empty() if self.memory is not None else S   # static classes of this frame (memory)
         n_used = 0
         if res.masks is not None and len(res.boxes):
             keep = []
@@ -297,8 +337,14 @@ class AsalpPerception(Node):
                             continue
                         pts = pts[np.linalg.norm(pts, axis=1) <= self.max_range]
                         pb = pts @ R.T + t
-                        if self.field.add_instance(S, nav, pb, cam_xy):
+                        x0, x1, y0, y1 = self.self_box
+                        pb = pb[~((pb[:, 0] >= x0) & (pb[:, 0] <= x1) & (pb[:, 1] >= y0) & (pb[:, 1] <= y1))]
+                        if self.field.add_instance(Ss if nav in self.mem_classes else S, nav, pb, cam_xy):
                             n_used += 1
+        if self.memory is not None:                     # per-frame field + remembered static cells
+            np.maximum(S, Ss, out=S)
+            self.memory.update(Ss, self.field.ox, self.field.oy, Time.from_msg(stamp).nanoseconds * 1e-9)
+            self.n_mem = self.memory.paint(S, self.field.ox, self.field.oy)
         t3 = time.perf_counter()
         msg = self._empty_msg(stamp)
         msg.costs = S.ravel().tolist()                 # [gy, gx] row-major -> index gy * width + gx
@@ -331,15 +377,30 @@ class AsalpPerception(Node):
             a = self.t_acc / 50
             self.get_logger().info(f"mean of 50 frames [ms]: decode {a[0]:.1f} detector {a[1]:.1f} field {a[2]:.1f} "
                                    f"total {a[3]:.1f} age {a[4]:.1f} | instances in the field (last) {n_used} | "
-                                   f"TF fallbacks {self.n_tf_fallback}")
+                                   f"TF fallbacks {self.n_tf_fallback} | grid pose with latest odom TF "
+                                   f"{self.n_grid_latest}"
+                                   + (f" | memory {self.memory.hold:g} s: {self.n_mem} cells" if self.memory else ""))
             self.t_acc[:] = 0
 
-    def _tf(self, sensor_frame, stamp):
+    def _grid_pose(self, stamp):
+        """Robot pose in the grid frame (odom) at the image stamp, WITHOUT waiting: the image stamp is often a few
+        ms newer than the last odom TF (EKF at 50 Hz), and waiting tf_timeout on every frame adds latency. If the
+        stamp is not in the buffer yet, the latest odom TF is used (error = robot motion in those few ms)."""
+        t = Time.from_msg(stamp)
+        if self.tf_buffer.can_transform(self.grid_frame, self.robot_frame, t):
+            tr = self.tf_buffer.lookup_transform(self.grid_frame, self.robot_frame, t)
+        else:
+            self.n_grid_latest += 1
+            tr = self.tf_buffer.lookup_transform(self.grid_frame, self.robot_frame, Time())
+        return tf_to_Rt(tr)
+
+    def _tf(self, sensor_frame, stamp, target=None):
+        target = target or self.robot_frame
         try:
-            tr = self.tf_buffer.lookup_transform(self.robot_frame, sensor_frame, Time.from_msg(stamp), self.tf_timeout)
+            tr = self.tf_buffer.lookup_transform(target, sensor_frame, Time.from_msg(stamp), self.tf_timeout)
         except TransformException:
             self.n_tf_fallback += 1
-            tr = self.tf_buffer.lookup_transform(self.robot_frame, sensor_frame, Time())
+            tr = self.tf_buffer.lookup_transform(target, sensor_frame, Time())
         return tf_to_Rt(tr)
 
 

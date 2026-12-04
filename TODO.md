@@ -207,6 +207,107 @@ Per ogni scenario (S1 cavo, S2 persona, S3 pallet), configurazione (`none`, `clo
 - [ ] Figura con le traiettorie sovrapposte delle tre configurazioni per scenario.
 - [ ] Testo dei risultati della Tabella 3 nel paper.
 
+### Griglia semantica nel frame `odom` (fatto, 2026-12-04)
+Prima la griglia era nel frame del robot (`base_link`): assi orientati come il robot, quindi in rviz ruotava e
+"si storceva" con lui (rviz la disegna con la posa attuale, il contenuto è dell'istante dell'immagine). Il critic
+invece era già corretto (usa la TF all'istante della griglia).
+Ora `grid_frame: odom` (in `asalp_perception.yaml`):
+- il campo si calcola **come prima, nel frame del robot** (filtro in altezza, regola C, bande, pesi e raggi);
+- solo i centri dei dischi vengono portati in `odom` con la posa del robot all'istante dell'immagine;
+- la griglia 6×6 m ha gli assi fissi nel mondo e l'origine che segue il robot, allineata alle celle (come la
+  costmap locale "rolling");
+- il `SemanticCritic` non cambia: legge il `frame_id` della griglia, e le traiettorie DWB sono già in `odom`;
+- differenza rispetto al frame del robot: solo l'arrotondamento di mezza cella sul bordo dei dischi (test: 2.5%
+  delle celle occupate, tutte sul bordo). `grid_frame: ''` torna al comportamento di prima.
+- Da verificare sul robot: in rviz (Fixed Frame `map`) la griglia resta ferma sugli oggetti mentre il robot gira.
+
+### Memoria breve della griglia semantica (implementata 2026-12-04, SPENTA di default)
+**Perché è servita (prova S1 col cavo, 2026-12-04).**
+- La geometria **non vede il cavo**, nemmeno con la STVL: lo scenario S1 è valido.
+- Prova `asalp` con vocabolario pilota a solo testo (`"orange wire"`, `floor_hazard`): il robot è passato sopra il
+  cavo (cavo di ~2.6 m quasi perpendicolare al percorso, nessuna via d'uscita). Dal CSV del critico: attivo in 7
+  cicli su 290, comando cambiato in 0; la griglia era **vuota** proprio mentre il robot attraversava il cavo.
+- Misura da fermi: la fascia del cavo sparisce quando il cavo è a **1.05 m dal paraurti** (~1.55 m dal centro del
+  robot). Il cavo era ancora nell'immagine e la maschera c'era a 1 m, con confidenza molto bassa (0.05–0.09, solo
+  testo): da vicino il riconoscimento cala ancora.
+- Il critico DWB valuta solo il **centro** del robot lungo traiettorie di `sim_time` 2.8 s × 0.25 m/s ≈ **0.7 m**.
+  → zona in cui la fascia è visibile (oltre ~1.5 m dal centro) e zona che il critico guarda (entro 0.7 m)
+  **non si sovrappongono**: con un campo per singolo frame un pericolo a terra esce dal campo prima che il
+  controllore lo raggiunga. È un limite del disegno, non un bug.
+
+**Cosa fa** (`asalp_field.GridMemory`, parametro `memory_s`, launch `memory_s:=8.0`):
+- solo con `grid_frame: odom` (una cella = un punto fisso del pavimento);
+- campo del frame corrente **come prima** + celle delle **classi statiche** viste negli ultimi `memory_s` secondi,
+  unite per massimo (stessa regola delle istanze); una cella rivista si rinfresca; oltre `memory_s` si spegne;
+- classi statiche (`memory_classes`): `floor_hazard`, `heavy_obstacle`, `furniture`, `generic_obstacle`,
+  `natural_obstacle`, `static_structure`. **Persone, veicoli, bici restano per singolo frame** (niente scie);
+- `memory_s: 0` (default) = comportamento identico a prima (campo del paper, Tabella 2);
+- il critico, Nav2 e le costmap **non cambiano**.
+
+**Durata scelta: 8 s.** Ultima volta che il cavo è visto: ~1.55 m davanti al centro. Il critico lo raggiunge dopo
+~0.65 m (2.6 s a 0.25 m/s); poi il robot deve deviare e **superarlo** (centro oltre la fascia + mezzo robot,
+~2 m dall'ultima vista, ~8 s). Con meno memoria il cavo si spegne mentre il robot è ancora accanto e `PathDist`
+lo riporta sul piano globale, che passa sopra il cavo. Deriva dell'odometria in 8 s: pochi cm.
+
+**Differenza rispetto al piano scritto prima (memoria "solo fuori dal campo visivo")**: qui la memoria vale anche
+dentro l'inquadratura, cioè le celle non vengono cancellate se il detector perde l'oggetto per qualche frame.
+Motivo: proprio da vicino la confidenza del cavo cala e il detector lo perde *mentre è ancora inquadrato*; una
+cancellazione "vedo il pavimento e non c'è niente" lo spegnerebbe nel momento peggiore.
+
+**Contro (restano validi)**: il campo dipende dalla storia (ablazione separata, non confrontabile con la Tabella
+2 se non così); i falsi positivi statici durano `memory_s`; un oggetto statico spostato lascia una cella fantasma
+per al massimo `memory_s`.
+
+**Verifica sul robot**
+- [ ] log all'avvio: `semantic grid in frame odom | memory 8 s for [...]`; ogni 50 frame `| memory 8 s: N cells`;
+- [ ] da fermi davanti al cavo, poi avanzando col joystick: in rviz la fascia **resta ferma sul cavo** anche
+      quando il cavo esce dall'inquadratura, e si spegne ~8 s dopo l'ultima vista;
+- [ ] persona che cammina davanti: **nessuna scia**.
+
+### Altri cambiamenti del 2026-12-04 (tutti come patch, da committare quando funziona)
+- **Costmap locale con STVL** (lidar 3D + camera posteriore) al posto di `voxel_layer`, inflation **dopo** gli
+  ostacoli; `expected_update_rate` lidar 1.5 s (nuvola ~6 Hz con buchi fino a 0.8 s), camera posteriore 0.0
+  (1.7 Hz con buchi di 2 s: senza controllo, altrimenti blocca il controller con "Costmap timed out").
+- `transform_tolerance: 1.0` nelle due costmap (la TF `map→odom` di AMCL arriva 0.3–0.5 s in ritardo; il
+  default 0.3 s faceva fallire i goal con "Transform data too old").
+- **`nav2_DWB_geometric.yaml` allineato** a `nav2_DWB_asalp.yaml`: stesse costmap, unica differenza il critico.
+- **YOLOE con vocabolario in fp32** (in fp16 Ultralytics 8.4.22 va in crash alla prima maschera). Closed-set resta fp16.
+- `self_box`: i punti del robot stesso non entrano nella griglia.
+- Scan posteriore (camera_1) fuso in `/scan`; per la mappa SLAM usare `rear:=false`. Mappa nuova `lab_dic04`.
+- Retromarcia **tenuta** (`min_vel_x: -0.25`, uguale nelle tre configurazioni): serve per sbloccarsi. Visto però
+  un ritorno di 3.6 m tutto in retromarcia (dietro: camera a 1.7 Hz, nessuna semantica). Da valutare il critico
+  standard `PreferForward` (retromarcia possibile ma penalizzata), uguale nelle tre configurazioni.
+- Strumenti: `tools/critic_logger.py` (CSV per ciclo DWB), `tools/analyze_critics.py` (una riga per prova),
+  `tools/record_trial.sh` (registrazione della prova; il topic dell'immagine di debug ora è `/compressed`).
+- Build: `perception_ai` è Python, i file in `install/` sono **copie**: dopo ogni modifica del codice o di
+  `asalp_perception.yaml` → `colcon build --symlink-install --packages-select perception_ai` sul robot.
+- Robot: OutdoorNav autonomy già fermo; `app-onav-sensors-1` contiene i driver di **tutti** i sensori (non
+  fermarlo); lidar a ~6 Hz invece di 10 (driver al 110% di CPU).
+
+### Da cambiare nel paper (cambiamenti sostanziali)
+- [ ] **Metodo**: il campo semantico è costruito per frame e espresso nel frame `odom`; opzionalmente con
+      **persistenza breve** `τ` (8 s) per le classi statiche; le classi dinamiche (persone) restano per frame.
+      Motivazione: zona cieca della camera davanti al paraurti (~1 m misurato) contro l'orizzonte del controllore
+      (~0.7 m dal centro). Analogia con il decadimento della STVL usato per la geometria.
+- [ ] **Ablazione** nella Tabella 3 (scenario S1): `asalp` senza memoria vs `asalp` con memoria, stesse metriche.
+- [ ] **Setup sperimentale**: costmap locale STVL (lidar 3D + camera posteriore) identica in tutte le
+      configurazioni; DWB con retromarcia; `sim_time` 2.8 s; critico semantico `scale` 10 (somma lungo la
+      traiettoria); YOLOE-26s in fp32 su RTX 4060; camera RGB 4.8 Hz; lidar ~6 Hz; camera posteriore ~1.7 Hz.
+- [ ] **Limiti**: la percezione semantica vede solo davanti; il planner globale non conosce la semantica (la
+      reazione è locale, del controllore); i recovery di Nav2 (spin, backup) ignorano la semantica.
+- [ ] **Vocabolario**: prove pilota con solo testo (`"orange wire"`, confidenza 0.05–0.09); le prove della Tabella
+      3 con il vocabolario del viewer (esempi visivi).
+- [ ] Scenario S1 = **evitamento**: cavo su un lato del passaggio, spazio libero ≥ 1 m dall'altro lato.
+
+### Prossimi passi
+- [ ] Applicare `grid_memory.patch`, `colcon build` di `perception_ai`, verifica qui sopra.
+- [ ] Vocabolario del laboratorio nel viewer con esempi visivi del cavo arancione (e persona, pallet).
+- [ ] S1 con il cavo **di lato**: `geometric`, `asalp` (`memory_s:=0`), `asalp` (`memory_s:=8.0`), stessa
+      partenza e stesso goal; `record_trial.sh` + `critic_logger.py` per ogni prova; punti del cavo con Publish Point.
+- [ ] Script di estrazione della traiettoria in `map` dalle registrazioni (`ros2 topic echo --bag` non c'è in
+      Jazzy) + metriche di sicurezza (attraversamento, distanza minima).
+- [ ] Decidere su `PreferForward` e sul critico valutato sull'impronta (bordo anteriore) invece che sul centro.
+
 ---
 
 ## Valori da annotare (servono nel paper)
@@ -217,11 +318,13 @@ Per ogni scenario (S1 cavo, S2 persona, S3 pallet), configurazione (`none`, `clo
 | `frame_id` della camera, altezza della camera | RGB `oak_d_pro_w_front_rgb_optical`, nuvola `oak_d_pro_w_front_right_optical`; altezza: |
 | Altezza massima del robot (`robot_height`) | |
 | Frame a quota pavimento | |
-| Diametro/altezza del cavo di S1 | |
-| Driver NVIDIA installato? GPU usata? | |
+| Diametro/altezza del cavo di S1 | cavo arancione (diametro: da misurare); invisibile alla costmap, anche con STVL |
+| Driver NVIDIA installato? GPU usata? | sì, 580.196.07 (DKMS, open); RTX 4060: closed in fp16, YOLOE con vocabolario in fp32 |
 | Ultralytics sul robot / esito di `check_vocab` | |
-| Tempi a bordo (`/perception/timing`): detector, field, total, age | |
+| Tempi a bordo (`/perception/timing`): detector, field, total, age | closed `yolo26s-seg`, GPU: detector ~8 ms, total ~13 ms, age 26–48 ms (field fino a ~40 ms con istanze: da guardare) |
 | Durata della sessione nel viewer per il laboratorio | |
+| Distanza a cui la camera perde il cavo (fascia spenta) | 1.05 m dal paraurti (~1.55 m dal centro), vocabolario solo testo |
+| Tempi a bordo con navigazione e 1–3 istanze (closed) | detector 15–22 ms, field 35–60 ms, total 60–95 ms, age 80–120 ms |
 
 ## GPU (RTX 4060) on the robot — done 2026-12-03
 - Clearpath image had no NVIDIA driver (only `nouveau`, which fails on AD107): torch saw no CUDA.

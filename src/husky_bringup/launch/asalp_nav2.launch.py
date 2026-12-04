@@ -6,6 +6,9 @@ namespace); the perception is the A-SALP node and the DWB parameters are those o
   # A-SALP (site vocabulary from the viewer)
   ros2 launch husky_bringup asalp_nav2.launch.py perception:=asalp \
       site_vocabulary:=/home/robot/asalp/vocab/site_vocabulary_lab.yaml map:=/path/map.yaml
+  # same, with the short-term memory of the semantic field (static classes persist 8 s; ablation of Table 3)
+  ros2 launch husky_bringup asalp_nav2.launch.py perception:=asalp memory_s:=8.0 \
+      site_vocabulary:=/home/robot/asalp/vocab/site_vocabulary_lab.yaml map:=/path/map.yaml
   # closed-set baseline (semantic critic fed by YOLO26s-seg with COCO labels)
   ros2 launch husky_bringup asalp_nav2.launch.py perception:=closed model:=yolo26s-seg.pt map:=/path/map.yaml
   # geometric planner (DWB without semantic critic)
@@ -41,6 +44,8 @@ def generate_launch_description():
         DeclareLaunchArgument('autostart', default_value='false'),
         DeclareLaunchArgument('model', default_value='yoloe-26s-seg.pt'),
         DeclareLaunchArgument('site_vocabulary', default_value=''),
+        DeclareLaunchArgument('memory_s', default_value='0.0',
+                              description='short-term memory of the semantic field [s]; 0 = per-frame (paper)'),
         DeclareLaunchArgument('odom_source', default_value='wheels', choices=['wheels', 'fixposition'],
                               description='odometry fed to the Clearpath EKF: wheels indoors, fixposition with GNSS'),
         LogInfo(msg=['=== Husky A300 - A-SALP, perception: ', perception, ' ===']),
@@ -59,7 +64,8 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([per, 'launch', 'asalp_perception.launch.py'])),
             launch_arguments=[('mode', perception), ('model', LaunchConfiguration('model')),
-                              ('site_vocabulary', LaunchConfiguration('site_vocabulary'))],
+                              ('site_vocabulary', LaunchConfiguration('site_vocabulary')),
+                              ('memory_s', LaunchConfiguration('memory_s'))],
             condition=IfCondition(PythonExpression(["'", perception, "' != 'none'"]))),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([nav, 'launch', 'nav2.launch.py'])),
