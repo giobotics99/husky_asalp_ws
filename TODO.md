@@ -298,15 +298,80 @@ per al massimo `memory_s`.
 - [ ] **Vocabolario**: prove pilota con solo testo (`"orange wire"`, confidenza 0.05–0.09); le prove della Tabella
       3 con il vocabolario del viewer (esempi visivi).
 - [ ] Scenario S1 = **evitamento**: cavo su un lato del passaggio, spazio libero ≥ 1 m dall'altro lato.
+- [ ] **§3.3, frase da correggere**: "still drives over it if no candidate is feasible, instead of freezing" è
+      FALSA con il critic attuale. Visto in `S1_asalpmem_02` (2026-12-04, cavo su tutto il corridoio): la traiettoria
+      scelta ha sempre costo semantico 0, quelle che toccano il cavo fino a 78 000 (geometrici ~35) → il critic fa
+      da veto; poiché `J_sem` è una somma su un orizzonte in TEMPO (2.8 s), una traiettoria più lenta è più corta e
+      non raggiunge la banda → il robot **rallenta (0.25 → 0.066 m/s) e si ferma davanti al cavo**; poi il progress
+      checker (0.5 m in 10 s) abortisce il goal. Decisione (2026-12-09): si ACCETTA "si ferma se non esiste un
+      candidato che eviti l'oggetto" (comportamento sicuro) e si riscrive la frase; il freeze diventa una metrica
+      (Tabella 5, colonna Freeze) e gli scenari devono lasciare un passaggio libero.
+- [ ] **Impronta del robot nel critic** (da decidere prima delle prove): `SemanticCritic` legge il campo solo sotto
+      il CENTRO di ogni posa (`custom_critic.cpp`, `scoreTrajectory`) e il campo non contiene il semiasse del robot
+      (banda del cavo r = 0.20 m, semiasse Husky 0.349 m) → il centro può passare a 0.21 m dal cavo senza costo
+      mentre la ruota ci passa sopra: Intrusion = 0 ma Hazard crossed = 1. Per la persona: r+h = 0.75 m dal centro
+      → solo ~0.25 m di lato e ~0.10 m davanti dal bordo del robot. Il geometrico invece tiene conto del robot:
+      `BaseObstacle` (centro) su costmap gonfiata 0.40 m ≥ raggio inscritto 0.349 m (gli angoli, raggio
+      circoscritto 0.605 m, li copre il collision monitor con il footprint).
+      **Scelta (a), implementata 2026-12-09**: `SemanticCritic.use_footprint: true` in `nav2_DWB_asalp.yaml` → per
+      ogni posa il massimo del campo sul centro + punti ogni 0.10 m sul bordo del footprint della costmap (35–39 punti
+      sull'Husky), come `ObstacleFootprint`. Il campo resta indipendente dal robot. `use_footprint: false` = vecchio
+      comportamento (centro). Paper: **Eq. 5** diventa `J_sem(T_i) = sum_k max_{q in F} S(R(θ_ik) q + (x_ik, y_ik))`
+      (F = impronta del robot); le distanze r_n della Tabella 1 valgono dal BORDO del robot.
+      Conseguenze: A-SALP più prudente (scansa il cavo di 0.20 m dalla ruota, la persona di 0.75 m dal paraurti) →
+      negli scenari il passaggio libero dal lato opposto all'oggetto deve essere ≥ 1.5 m.
+      Verifica sul robot: log `SemanticCritic: footprint of 4 vertices (perimeter ~3.4 m) -> 35-39 sample points`,
+      e con `critic_logger.py` `sem_n_pos` più alto di prima a parità di scena (più candidati toccano il campo).
+- [ ] **Metriche reali coerenti con il critic**: Intrusion sul robot reale = IMPRONTA del robot nell'impronta vera
+      dell'oggetto (non solo il centro, come nell'Eq. 9 del replay); scriverlo nel §4.2.
 
 ### Prossimi passi
+- [ ] **Tabella 5 (decisa 2026-12-10)**, generata da `nav_metrics.py summary`:
+      colonne Success, Hazard crossed, Intrusion (sì/no → **conteggi k/5**, test esatto di **Fisher** contro il
+      geometrico) + Clear. cable, Clear. person, t<0.5 m, Path, Duration, Freeze (media ± std, **Mann-Whitney**).
+      "–" dove l'oggetto non c'è. **Success = goal raggiunto, senza abort, senza urti con ostacoli geometrici**
+      (impronta nelle celle occupate della mappa oltre 5 cm); il contatto con il pericolo è SOLO in Hazard crossed
+      (altrimenti in S1 le due colonne direbbero la stessa cosa). Clearance divisa per oggetto (in S3 cavo e
+      persona). **Max deviation fuori dalla tabella**: ha senso solo in S0 → nel testo ("in the empty corridor,
+      A-SALP deviates at most x ± y m from the geometric path"); la riga S0 resta solo con Success, Path, Duration,
+      Freeze (o va tutta nel testo). Nel §4.3 aggiornare la definizione di success e scrivere i due test.
+- [ ] **Memoria = parte del metodo**: §3.3 descrive il campo con persistenza breve τ (8 s) per le classi
+      statiche (la frase "the field is rebuilt at every frame" va tolta, anche nei Limiti del §6). La **baseline
+      closed-set usa la stessa memoria** (`perception:=closed memory_s:=8.0`, già così in `TERMINALI.md`), così la
+      frase del §4.3 "runs the same semantic field and critic" resta vera anche per la memoria e il vantaggio di
+      A-SALP viene solo dalla percezione. Ablazione: "A-SALP senza memoria" (`memory_s:=0.0`) solo in S1.
 - [ ] Applicare `grid_memory.patch`, `colcon build` di `perception_ai`, verifica qui sopra.
 - [ ] Vocabolario del laboratorio nel viewer con esempi visivi del cavo arancione (e persona, pallet).
 - [ ] S1 con il cavo **di lato**: `geometric`, `asalp` (`memory_s:=0`), `asalp` (`memory_s:=8.0`), stessa
       partenza e stesso goal; `record_trial.sh` + `critic_logger.py` per ogni prova; punti del cavo con Publish Point.
-- [ ] Script di estrazione della traiettoria in `map` dalle registrazioni (`ros2 topic echo --bag` non c'è in
-      Jazzy) + metriche di sicurezza (attraversamento, distanza minima).
+- [x] `tools/nav_metrics.py` (2026-12-10): traiettoria in `map` dai bag (senza ROS, `rosbags`) + tutte le metriche
+      della Tabella 5 + livello decisione da `/evaluation` + `check`, `batch`, `summary` (Mann-Whitney), `plot`.
+      Collaudato su bag sintetici; da verificare sul primo run vero. Ground truth: `tools/scenario_template.yaml`.
 - [ ] Decidere su `PreferForward` e sul critico valutato sull'impronta (bordo anteriore) invece che sul centro.
+- [ ] **Bag**: finora le prove hanno salvato solo i CSV del critic (+ mcap di venerdì senza goal, immagini,
+      clicked_point). Da qui in poi OGNI prova con `ros2 bag record` (record_trial aggiornato), anche il geometrico
+      con la percezione accesa (griglia registrata, critic spento).
+- [ ] `S1_asalpmem_01` (2026-12-04): `/plan`, `/local_plan`, `/evaluation` a 0 messaggi in 99 s → il planner
+      globale non ha mai prodotto un percorso (recovery e abort); NON dipende dalla memoria (la griglia non entra
+      nelle costmap). Controllare `Failed to create plan` nel log (partenza/goal in ostacolo o goal troppo vicino).
+- [ ] Età della griglia con memoria 400–1400 ms (prima ~190) a frequenza normale (4.1 Hz) e ~1700 celle già da
+      fermo: verificare con `/perception/timing` e la griglia registrata (memoria lenta? falsi positivi a soglia 0.05?).
+- [x] **Prova da fermo (2026-12-10, e-stop premuta, `TEST_asalp_00`)**: critic sull'impronta caricato
+      (`39 sample points`, perimetro 3.46 m con la padding); bag completo (status, RGB, griglia, evaluation).
+      `semantic critic active in 0`: ATTESO, le traiettorie arrivano a ~1.2 m dal centro (0.7 m + bordo 0.5 m),
+      la camera vede il cavo da ~1.55 m → da fermo il critic non può mai attivarsi; serve un run in movimento.
+      Controller: 70 avvisi `missed its desired rate` su ~3100 cicli (mediana 18.4 Hz, i cali forti alle ripartenze
+      del goal). Percezione con 4-5 istanze e Nav2 attivo: detector 42-51 ms, campo 52-63 ms, totale 107-125 ms,
+      età 131-146 ms (da fermo, scena vuota: 16 ms). Il campo è il primo da ottimizzare se serve.
+      `critic_logger.py` perde ~3 cicli su 4 (messaggi `/evaluation` grandi): per il paper usare il bag
+      (`tools/nav_metrics.py`).
+- [ ] **Lanciare sempre da `~/asalp/models`**: `model:=yoloe-26s-seg.pt` è un nome relativo e `mobileclip2_b.ts`
+      va trovato nella cartella corrente; da un'altra cartella Ultralytics prova a scaricarli (robot offline) e il
+      nodo muore (`Download failure`). Vedi `TERMINALI.md`.
+- [ ] Immagine di debug: disegna tutte le istanze sopra la soglia minima del vocabolario (0.05), non solo quelle
+      che entrano nel campo (soglia della loro classe) → disegnare solo quelle usate.
+- [ ] Log nel critic (C++) dell'età della griglia VISTA DAL CRITIC (il logger Python dice 300-550 ms, il nodo
+      ~140 ms).
 
 ---
 

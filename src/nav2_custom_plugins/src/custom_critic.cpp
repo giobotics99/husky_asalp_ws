@@ -1,5 +1,6 @@
 #include "nav2_custom_plugins/custom_critic.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -41,6 +42,8 @@ void CustomCritic::onInit()
   use_grid_stamp_tf_ = param<bool>(node, p + "use_grid_stamp_tf", use_grid_stamp_tf_);
   tf_timeout_ = param<double>(node, p + "tf_timeout", tf_timeout_);
   publish_debug_ = param<bool>(node, p + "publish_debug", publish_debug_);
+  use_footprint_ = param<bool>(node, p + "use_footprint", use_footprint_);
+  footprint_step_ = std::max(0.02, param<double>(node, p + "footprint_step", footprint_step_));
 
   grid_sub_ = node->create_subscription<salp_msgs::msg::SemanticGrid>(
     grid_topic_, rclcpp::SystemDefaultsQoS(),
@@ -52,9 +55,48 @@ void CustomCritic::onInit()
       "perception/semantic_debug_hits", rclcpp::SystemDefaultsQoS());
   }
   RCLCPP_INFO(
-    logger_, "SemanticCritic '%s': topic %s, max age %.1f s, %s, tf at %s", name_.c_str(),
+    logger_, "SemanticCritic '%s': topic %s, max age %.1f s, %s, tf at %s, scored on the %s", name_.c_str(),
     grid_topic_.c_str(), max_grid_age_, sum_scores_ ? "sum" : "max",
-    use_grid_stamp_tf_ ? "grid stamp" : "latest");
+    use_grid_stamp_tf_ ? "grid stamp" : "latest", use_footprint_ ? "robot footprint" : "robot centre");
+}
+
+void CustomCritic::buildFootprintSamples()
+{
+  fp_samples_.clear();
+  fp_samples_.emplace_back(0.0, 0.0);  // the centre: footprint scoring is never below centre scoring
+  const auto fp = costmap_ros_->getRobotFootprint();  // padded polygon in the robot frame
+  if (fp.size() < 3) {
+    RCLCPP_WARN(logger_, "SemanticCritic: footprint with %zu points, scoring the centre only", fp.size());
+    return;
+  }
+  double perimeter = 0.0;
+  for (size_t i = 0; i < fp.size(); ++i) {
+    const auto & a = fp[i];
+    const auto & b = fp[(i + 1) % fp.size()];
+    const double len = std::hypot(b.x - a.x, b.y - a.y);
+    perimeter += len;
+    const int n = std::max(1, static_cast<int>(std::ceil(len / footprint_step_)));
+    for (int k = 0; k < n; ++k) {  // a included, b is the first point of the next edge
+      const double t = static_cast<double>(k) / n;
+      fp_samples_.emplace_back(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
+    }
+  }
+  RCLCPP_INFO(
+    logger_, "SemanticCritic: footprint of %zu vertices (perimeter %.2f m) -> %zu sample points every %.2f m",
+    fp.size(), perimeter, fp_samples_.size(), footprint_step_);
+}
+
+double CustomCritic::lookup(double x, double y) const
+{
+  const auto & g = *cycle_grid_;
+  const double gxw = t_cos_ * x - t_sin_ * y + t_x_;
+  const double gyw = t_sin_ * x + t_cos_ * y + t_y_;
+  const int gx = static_cast<int>(std::floor((gxw - origin_x_) * inv_res_));
+  const int gy = static_cast<int>(std::floor((gyw - origin_y_) * inv_res_));
+  if (gx < 0 || gy < 0 || gx >= static_cast<int>(g.width) || gy >= static_cast<int>(g.height)) {
+    return 0.0;
+  }
+  return g.costs[static_cast<size_t>(gy) * g.width + gx];
 }
 
 void CustomCritic::semanticGridCallback(const salp_msgs::msg::SemanticGrid::SharedPtr msg)
@@ -113,6 +155,18 @@ bool CustomCritic::prepare(
     return true;
   }
   tf2::fromMsg(tf_msg.transform, traj_to_grid_);
+  {
+    const tf2::Matrix3x3 & r = traj_to_grid_.getBasis();
+    double roll, pitch, yaw;
+    r.getRPY(roll, pitch, yaw);
+    t_cos_ = std::cos(yaw);
+    t_sin_ = std::sin(yaw);
+    t_x_ = traj_to_grid_.getOrigin().x();
+    t_y_ = traj_to_grid_.getOrigin().y();
+  }
+  if (use_footprint_ && fp_samples_.empty()) {
+    buildFootprintSamples();
+  }
   inv_res_ = 1.0 / cycle_grid_->resolution;
   origin_x_ = cycle_grid_->origin.position.x;
   origin_y_ = cycle_grid_->origin.position.y;
@@ -125,16 +179,25 @@ double CustomCritic::scoreTrajectory(const dwb_msgs::msg::Trajectory2D & traj)
   if (!active_) {
     return 0.0;
   }
-  const auto & g = *cycle_grid_;
   double score = 0.0;
   for (const auto & pose : traj.poses) {
-    const tf2::Vector3 p = traj_to_grid_ * tf2::Vector3(pose.x, pose.y, 0.0);
-    const int gx = static_cast<int>(std::floor((p.x() - origin_x_) * inv_res_));
-    const int gy = static_cast<int>(std::floor((p.y() - origin_y_) * inv_res_));
-    if (gx < 0 || gy < 0 || gx >= static_cast<int>(g.width) || gy >= static_cast<int>(g.height)) {
-      continue;
+    double c = 0.0;
+    double hx = pose.x, hy = pose.y;   // point where c was found (debug)
+    if (use_footprint_ && !fp_samples_.empty()) {
+      const double co = std::cos(pose.theta), si = std::sin(pose.theta);
+      for (const auto & q : fp_samples_) {
+        const double x = pose.x + co * q.first - si * q.second;
+        const double y = pose.y + si * q.first + co * q.second;
+        const double v = lookup(x, y);
+        if (v > c) {
+          c = v;
+          hx = x;
+          hy = y;
+        }
+      }
+    } else {
+      c = lookup(pose.x, pose.y);
     }
-    const double c = g.costs[static_cast<size_t>(gy) * g.width + gx];
     if (sum_scores_) {
       score += c;
     } else if (c > score) {
@@ -142,8 +205,8 @@ double CustomCritic::scoreTrajectory(const dwb_msgs::msg::Trajectory2D & traj)
     }
     if (publish_debug_ && c > 0.0) {
       geometry_msgs::msg::Point32 q;
-      q.x = static_cast<float>(p.x());
-      q.y = static_cast<float>(p.y());
+      q.x = static_cast<float>(t_cos_ * hx - t_sin_ * hy + t_x_);
+      q.y = static_cast<float>(t_sin_ * hx + t_cos_ * hy + t_y_);
       q.z = static_cast<float>(c / 100.0);
       debug_points_.push_back(q);
     }

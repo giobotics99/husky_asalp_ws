@@ -127,6 +127,11 @@ controller_server:
       SemanticCritic.sum_scores: true       # J_sem = sum of the field along the candidate (paper, Eq. J_sem)
       SemanticCritic.use_grid_stamp_tf: true
       SemanticCritic.tf_timeout: 0.02
+      # 2026-12-09: field read on the robot FOOTPRINT of every pose (max over centre + points every 0.10 m on the
+      # edges of the costmap footprint), not only under the centre: the band of a cable (r = 0.20 m) is kept from
+      # the WHEELS (half width 0.35 m), the disc of a person from the bumper. Like ObstacleFootprint for the costmap.
+      SemanticCritic.use_footprint: true
+      SemanticCritic.footprint_step: 0.10
       SemanticCritic.publish_debug: false
 
 local_costmap:

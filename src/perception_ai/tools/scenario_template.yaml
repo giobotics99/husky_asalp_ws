@@ -1,0 +1,25 @@
+# Ground truth of ONE scenario for nav_metrics.py (copy to ~/asalp/scenarios/<S>.yaml, e.g. S1.yaml).
+# All positions in the MAP frame [m], measured on the day with rviz "Publish Point" on the map you use for the
+# runs (echo of /a300_00062/clicked_point, see TERMINALI.md). If you move an object, measure it again.
+scenario: S1
+description: "cavo arancione sul lato destro del passaggio, passaggio libero 1.6 m a sinistra"
+date: 2026-12-11
+map: lab_piano_terra.yaml
+
+# Goal of every run (the same for every configuration). Optional: if missing, nav_metrics uses the last pose
+# of the global plan of each run.
+goal: [4.80, -0.35]
+goal_tolerance: 0.30          # m: arrival radius (DWB xy_goal_tolerance 0.25 + AMCL noise)
+start: [0.00, 0.00, 0.0]      # x, y, yaw: where the robot is placed (tape on the floor), for the record
+
+objects:
+  # floor hazard: polyline along the cable (2 or more points), thickness of the cable
+  - name: cable
+    nav: floor_hazard
+    points: [[2.40, -1.60], [2.45, -0.80], [2.50, 0.10]]
+    thickness: 0.02
+  # person (or any compact object): centre of the body + body radius (default: half_depth of the class)
+  # - name: person
+  #   nav: human
+  #   xy: [3.80, 0.90]
+  #   body_radius: 0.20
