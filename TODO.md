@@ -335,6 +335,12 @@ per al massimo `memory_s`.
       persona). **Max deviation fuori dalla tabella**: ha senso solo in S0 → nel testo ("in the empty corridor,
       A-SALP deviates at most x ± y m from the geometric path"); la riga S0 resta solo con Success, Path, Duration,
       Freeze (o va tutta nel testo). Nel §4.3 aggiornare la definizione di success e scrivere i due test.
+- [ ] **Mappatura del piano terra (2026-12-10)**: bag `~/asalp_data/mapping/area_piano_terra` (6 min, 2.9 GB,
+      completo: RGB 4.2 Hz, nuvola 8 Hz, odometria 50 Hz, `/scan`, TF) copiato sul NUC; **mappa NON salvata** (PC
+      scarico prima di `map_saver_cli`) → rifare la mappa giù (stavolta in `tmux`, salvare subito) oppure
+      ricostruirla dal bag (togliere la vecchia `map → odom` dalla TF e rigiocarlo in slam_toolbox).
+      `slam_mapping.launch.py` ora avvia il ponte dell'odometria (prima mancava: niente `odom`/`map`).
+      Frame per il viewer: `tools/bag_to_viewer_frames.py` (1 su 5, punti 3D nel frame del robot, posa camera).
 - [ ] **Memoria = parte del metodo**: §3.3 descrive il campo con persistenza breve τ (8 s) per le classi
       statiche (la frase "the field is rebuilt at every frame" va tolta, anche nei Limiti del §6). La **baseline
       closed-set usa la stessa memoria** (`perception:=closed memory_s:=8.0`, già così in `TERMINALI.md`), così la

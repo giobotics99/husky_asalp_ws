@@ -2,7 +2,9 @@
 
 Launches everything needed to drive around and build a map:
   1. pointcloud_to_laserscan (3D lidar → /scan)
-  2. slam_toolbox (synchronous SLAM)
+  2. odometry bridge (wheel odometry → Clearpath EKF → odom -> base_link): without it there is no odom frame and
+     slam_toolbox publishes no map (2026-12-10: SLAM ran without odom/map until the bridge was started by hand)
+  3. slam_toolbox (synchronous SLAM)
 
 After mapping, save the map with:
   ros2 run nav2_map_server map_saver_cli -f ~/husky_nav2_ws/src/husky_nav2/maps/my_map \
@@ -22,6 +24,7 @@ from launch.actions import (
 )
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
 
 
 def generate_launch_description():
@@ -37,6 +40,9 @@ def generate_launch_description():
             choices=['true', 'false'],
             description='Synchronous (true) or asynchronous (false) SLAM'),
         DeclareLaunchArgument(
+            'odom_source', default_value='wheels', choices=['wheels', 'fixposition'],
+            description='odometry fed to the Clearpath EKF: wheels indoors, fixposition with GNSS'),
+        DeclareLaunchArgument(
             'autostart', default_value='true',
             choices=['true', 'false'],
             description='Automatically startup the nav2 stack'),    
@@ -44,7 +50,7 @@ def generate_launch_description():
         LogInfo(msg='=== Husky A300 — SLAM Mapping Session ==='),
         LogInfo(msg='Drive the robot around to build a map.'),
         LogInfo(msg='Save map: ros2 run nav2_map_server map_saver_cli '
-                     '-f ~/husky_nav2_ws/src/husky_nav2/maps/my_map '
+                     '-f ~/husky_asalp_ws/src/husky_nav2/maps/my_map '
                      '--ros-args -r __ns:=/a300_00062'),
 
         # ── 1. Pointcloud → LaserScan ────────────────────────────
@@ -55,7 +61,12 @@ def generate_launch_description():
                     'pointcloud_to_scan.launch.py'])),
         ),
 
-        # ── 2. SLAM Toolbox ─────────────────────────────────────
+        # ── 2. Odometry bridge (same as asalp_nav2.launch.py) ──
+        Node(package='husky_nav2', executable='fixposition_remap_bridge.py', name='fixposition_remap_bridge',
+             output='screen', parameters=[{'use_sim_time': LaunchConfiguration('use_sim_time'),
+                                           'source': LaunchConfiguration('odom_source')}]),
+
+        # ── 3. SLAM Toolbox ─────────────────────────────────────
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 PathJoinSubstitution([

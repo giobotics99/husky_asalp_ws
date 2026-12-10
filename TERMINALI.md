@@ -125,32 +125,50 @@ piedi), partenza, goal. Copia i numeri in `~/asalp/scenarios/S1.yaml` partendo d
 
 ---
 
-## 6. Mappatura (giorno 1)
+## 6. Mappatura
 
-**Robot, terminale 1**: SLAM con il solo lidar davanti (la camera posteriore sporca la mappa):
+**Robot, terminale 1** (dentro `tmux new -s slam`: se il PC si spegne, SLAM continua): SLAM con il solo lidar
+davanti (la camera posteriore sporca la mappa). Il launch avvia anche il **ponte dell'odometria** (ruote → EKF →
+`odom → base_link`): senza, non ci sono né `odom` né `map`.
 
 ```bash
 source ~/husky_asalp_ws/install/setup.bash
 ros2 launch husky_bringup slam_mapping.launch.py rear:=false
 ```
 
-**Robot, terminale 2** (in `tmux`): registrazione della mappatura (RGB, nuvola, TF, odometria) per il viewer.
-Controlla prima lo spazio (`df -h ~`, servono ~6 GB ogni 10 minuti).
+**Robot, terminale 2** (dentro `tmux new -s rec`): registrazione della mappatura per il viewer (RGB, nuvola, TF,
+odometria, `/scan`). Spazio: ~3 GB ogni 6 minuti.
 
 ```bash
 bash ~/husky_asalp_ws/src/perception_ai/tools/record_mapping.sh lab_piano_terra
 ```
 
 Guida lento (0.2-0.3 m/s) con il joystick; cavo, sedie, scatole per terra; una persona che cammina (non ferma,
-sennò finisce nella mappa). Alla fine, **robot, terminale 3**, salva la mappa:
+sennò finisce nella mappa); torna al punto di partenza. **Appena finito il giro, PRIMA di tutto**, robot,
+terminale 3, salva la mappa:
 
 ```bash
 ros2 run nav2_map_server map_saver_cli -f ~/husky_asalp_ws/src/husky_nav2/maps/lab_piano_terra --ros-args -r __ns:=/a300_00062
+ls -la ~/husky_asalp_ws/src/husky_nav2/maps/lab_piano_terra.*
 ```
 
-Poi `Ctrl+C` nella registrazione e nello SLAM. Da qui in poi `MAP=.../lab_piano_terra.yaml`.
+Poi `Ctrl+C` nella registrazione e nello SLAM. Da qui in poi `MAP=.../lab_piano_terra.yaml`. La mappa sta solo
+sul robot: **prima del prossimo `copia_husky`** riportala nel repo del NUC
+(`rsync -av "robot@192.168.131.1:husky_asalp_ws/src/husky_nav2/maps/lab_piano_terra.*" ~/husky_asalp_ws/src/husky_nav2/maps/`).
 
----
+### Frame per il viewer del vocabolario (NUC)
+
+Copia il bag della mappatura e estrai un frame ogni cinque (paper §3.2) con i punti 3D e la posa della camera:
+
+```bash
+rsync -av --progress robot@192.168.131.1:asalp/mapping/ ~/asalp_data/mapping/
+source /opt/ros/jazzy/setup.bash && source ~/husky_asalp_ws/install/setup.bash
+python3 ~/husky_asalp_ws/src/perception_ai/tools/bag_to_viewer_frames.py ~/asalp_data/mapping/lab_piano_terra --out ~/asalp_data/viewer/lab_piano_terra
+```
+
+Escono `rgb/` (le immagini, cartella da dare al viewer), `points/` (per ogni frame i pixel e la posizione 3D dei
+punti nel frame del robot: profondità delle maschere e filtro in altezza), `frames.csv`, `calibration.yaml`
+(posa e inclinazione della camera, da confrontare con il metro).
 
 ## 7. Dopo le prove: copia e metriche (NUC)
 

@@ -224,6 +224,8 @@ class RosReader:
 
     def deserialize(self, raw, msgtype):
         from rclpy.serialization import deserialize_message
+        if msgtype not in self._cls and not self.can_decode(msgtype):   # class loaded on first use
+            raise KeyError(f"message type {msgtype} not installed / not sourced")
         return deserialize_message(raw, self._cls[msgtype])
 
 
