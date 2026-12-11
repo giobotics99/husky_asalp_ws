@@ -1,0 +1,7 @@
+image: area_piano_terra.pgm
+mode: trinary
+resolution: 0.050
+origin: [-14.537, -22.446, 0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.196

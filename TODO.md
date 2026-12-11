@@ -341,6 +341,14 @@ per al massimo `memory_s`.
       ricostruirla dal bag (togliere la vecchia `map → odom` dalla TF e rigiocarlo in slam_toolbox).
       `slam_mapping.launch.py` ora avvia il ponte dell'odometria (prima mancava: niente `odom`/`map`).
       Frame per il viewer: `tools/bag_to_viewer_frames.py` (1 su 5, punti 3D nel frame del robot, posa camera).
+- [ ] **Prove S1 al piano terra (2026-12-11)**: `S1_geometric_11`, `S1_asalp_11` … `_11_h` (8 A-SALP).
+      Log: 3 goal abortiti SUBITO per `Transform data too old when converting from odom to map` (map->odom di AMCL
+      0.51 s vecchia, tolleranza del controller 0.5 s) insieme a `Robot to stop due to invalid source` del collision
+      monitor (`/scan` 1.5 s in ritardo): problema di infrastruttura, non della semantica → `FollowPath.transform_tolerance`
+      portata a 1.0 s (asalp e geometric). Il collision monitor si è fermato solo 4 volte, ai cambi di goal: i
+      `Failed to make progress` (freeze) NON vengono da lì. Verificare con i video se sono freeze davanti al cavo.
+      Le prove abortite subito vanno escluse dalle statistiche (non è un insuccesso del metodo) e rifatte.
+      `record_trial.sh` registra ora anche `/perception/semantic_grid_viz`; `tools/grid_viz.py` la ricrea per i bag vecchi.
 - [ ] **Memoria = parte del metodo**: §3.3 descrive il campo con persistenza breve τ (8 s) per le classi
       statiche (la frase "the field is rebuilt at every frame" va tolta, anche nei Limiti del §6). La **baseline
       closed-set usa la stessa memoria** (`perception:=closed memory_s:=8.0`, già così in `TERMINALI.md`), così la

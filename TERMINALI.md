@@ -204,6 +204,61 @@ Senza ROS (un PC qualsiasi, anche WSL senza workspace): stessa cosa con la libre
 
 ---
 
+### Posizione del cavo non misurata: stima dai bag
+
+Se il cavo non è stato misurato con Publish Point, si stima dalla griglia semantica delle prove (il cavo come lo
+ha visto il robot: è una STIMA, nel paper va dichiarata come tale). Usa solo le prove con il cavo nella stessa
+posizione e con la percezione accesa (non le geometric):
+
+```bash
+python3 ~/husky_asalp_ws/src/perception_ai/tools/cable_from_bags.py ~/asalp_data/trials/S1_asalp_11* --out ~/asalp_data/scenarios/S1_estimated
+# -> una stima PER PROVA (S1_estimated_<prova>.yaml/.png) e quanto differiscono tra loro;
+#    sceglierne una (la prova in cui il robot ha visto meglio il cavo) e copiarla in S1.yaml
+```
+
+Guarda `S1_estimated.png` (in rosso la linea stimata): se ha preso anche sedie o altro, ripeti con
+`--roi XMIN XMAX YMIN YMAX` intorno al cavo. Poi le metriche con `--scenario ~/asalp_data/scenarios/S1_estimated.yaml`
+(senza goal: lo script prende la fine del piano di ogni prova).
+
+## 7b. Rivedere una prova (cosa vedeva il robot)
+
+**Video** della camera o dell'immagine segmentata (la cosa più veloce):
+
+```bash
+python3 ~/husky_asalp_ws/src/perception_ai/scripts/bag_to_images.py --bag ~/asalp_data/trials/S1_asalp_11_b --topics /perception/segmented_image/compressed --output ~/asalp_data/video/S1_asalp_11_b --video --fps 2
+```
+
+**Foxglove**: *Open local file* sul `.mcap` della prova (niente ROS, niente robot).
+
+**rviz con `ros2 bag play`**, in una rete ROS **isolata** (solo il NUC): rigiocato sulla rete del robot, il bag
+manderebbe i messaggi al robot vero. Non rigiocare mai `cmd_vel`. In OGNI terminale usato per rivedere:
+
+```bash
+export ROS_DOMAIN_ID=42; unset ROS_DISCOVERY_SERVER ROS_SUPER_CLIENT; export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+source /opt/ros/jazzy/setup.bash && source ~/husky_asalp_ws/install/setup.bash
+```
+
+Terminale 1, il bag (spazio = pausa):
+
+```bash
+ros2 bag play ~/asalp_data/trials/S1_asalp_11_b --clock --topics /a300_00062/tf /a300_00062/tf_static /a300_00062/map /a300_00062/plan /a300_00062/local_plan /a300_00062/local_costmap/costmap /perception/semantic_grid /perception/semantic_grid_viz /perception/segmented_image/compressed /a300_00062/oak_d_pro_w_front/image_color/compressed
+```
+
+Terminale 2, rviz:
+
+```bash
+rviz2 -d ~/husky_asalp_ws/rviz/husky_rviz.rviz --ros-args -r __ns:=/a300_00062 -r /tf:=tf -r /tf_static:=tf_static -p use_sim_time:=true
+```
+
+Terminale 3, **solo per i bag registrati prima del 2026-12-11** (che non hanno la griglia `_viz`): la ricrea dalla
+griglia registrata, così rviz la disegna.
+
+```bash
+python3 ~/husky_asalp_ws/src/perception_ai/tools/grid_viz.py --ros-args -p use_sim_time:=true
+```
+
+Alla fine chiudi questi terminali: le variabili valgono solo lì.
+
 ## 8. Problemi frequenti
 
 | Sintomo | Causa | Cosa fare |

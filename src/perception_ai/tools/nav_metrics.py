@@ -50,6 +50,9 @@ Metrics of one run (columns of the CSV)
     t_close_human_s  time with footprint closer than 0.5 m to a human (Table 5 t<0.5m)
     freeze_s         time standing still (< 0.02 m/s) for more than 2 s farther than 0.5 m from the goal
     dev_mean_m / dev_max_m     distance of the path from the first global plan (geometric path, no semantics)
+    v_mean_mps, v_max_mps      path / duration, peak speed (odometry)
+    cost_mean / cost_std       total cost of the trajectory selected by DWB, over the control cycles
+    cost_geo_mean / _std       the same without the semantic term (comparable with the geometric planner)
     dec_n, dec_intr_fp, dec_intr_centre   decision level (/evaluation): share of control cycles whose
                      SELECTED trajectory enters a ground-truth footprint (footprint / centre rule)
     dec_sem_active, dec_changed   share of cycles with some candidate on the semantic field / in which the
@@ -86,6 +89,7 @@ EXPECTED = {T_TF: 20, T_TFS: 0, f"{NS}/platform/odom/filtered": 20, f"{NS}/amcl_
             T_EVAL: 5, f"{NS}/local_plan": 5, T_CMD: 5, T_STATUS: 0, T_MAP: 0,
             T_GRID: 2, T_TIMING: 2, f"{NS}/oak_d_pro_w_front/image_color/compressed": 2}
 NOT_IN_GEOMETRIC = {T_GRID, T_TIMING}
+CONTROLLER_TOPICS = {T_EVAL, f"{NS}/local_plan", T_CMD}
 
 
 # ------------------------------------------------------------------------------------------------ bag reading
@@ -417,6 +421,7 @@ class FastEval:
             return row
         best_i = best if 0 <= best < nt else min(legal, key=lambda i: trajs[i][0])
         tot_b, sem_b, ps, _ = trajs[best_i]
+        row["cost"], row["cost_sem"] = float(tot_b), float(sem_b)
         if ps is not None:
             row["poses"] = np.frombuffer(b, dtype="<f8", count=3 * ps[1], offset=ps[0]).reshape(-1, 3).copy()
         else:
@@ -442,6 +447,7 @@ def eval_row(m):
     best_i = m.best_index if 0 <= m.best_index < len(m.twists) else min(legal, key=lambda it: it[1].total)[0]
     best = m.twists[best_i]
     row["poses"] = np.array([[p.x, p.y, p.theta] for p in best.traj.poses]).reshape(-1, 3)
+    row["cost"], row["cost_sem"] = float(best.total), float(sc(best, SEM))
     row["has_sem"] = any(s.name == SEM for s in legal[0][1].scores)
     if row["has_sem"]:
         row["sem_active"] = any(sc(t, SEM) > 0 for _, t in legal)
@@ -521,6 +527,37 @@ def poly_line(poly, line):
     return best
 
 
+def poly_points(poly, pts):
+    """distance CONVEX polygon (filled) <-> nearest of many points, vectorised."""
+    poly = np.asarray(poly, dtype=float)
+    n = len(poly)
+    cross = []
+    best = np.full(len(pts), np.inf)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        ab = b - a
+        ap = pts - a
+        t = np.clip((ap @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+        best = np.minimum(best, np.linalg.norm(ap - t[:, None] * ab, axis=1))
+        cross.append(ab[0] * ap[:, 1] - ab[1] * ap[:, 0])
+    cross = np.array(cross)
+    inside = (cross >= 0).all(0) | (cross <= 0).all(0)
+    best[inside] = 0.0
+    return float(best.min())
+
+
+def densify(line, step=0.025):
+    """polyline -> points every `step` m (nearest-point distance then equals the polyline distance within step/2)."""
+    line = np.asarray(line, dtype=float)
+    if len(line) < 2:
+        return line
+    out = [line[0]]
+    for a, b in zip(line[:-1], line[1:]):
+        n = max(1, int(np.ceil(np.linalg.norm(b - a) / step)))
+        out.extend(a + (b - a) * (np.arange(1, n + 1)[:, None] / n))
+    return np.array(out)
+
+
 def pt_line(p, line):
     if len(line) == 1:
         return float(np.linalg.norm(p - line[0]))
@@ -541,6 +578,10 @@ class GtObject:
         self.name, self.nav = spec.get("name", spec["nav"]), spec["nav"]
         k = classes[self.nav]
         self.band = k.get("footprint", "disc") in ("band", "mask")
+        # cloud: true -> `points` is an unordered SET of points along the object (e.g. estimated from the semantic
+        # grid by cable_from_bags.py), distances are taken to the nearest point, not to a polyline
+        self.cloud = bool(spec.get("cloud", False))
+        self.estimated = bool(spec.get("estimated", False))
         if "points" in spec:
             self.line = np.array(spec["points"], dtype=float).reshape(-1, 2)
         else:
@@ -554,9 +595,13 @@ class GtObject:
         self.human = self.nav == "human"
 
     def d_centre(self, p):           # distance of a point from the object geometry (axis)
+        if self.cloud:
+            return float(np.min(np.linalg.norm(self.line - np.asarray(p, dtype=float)[:2], axis=1)))
         return pt_line(np.asarray(p, dtype=float), self.line)
 
     def d_poly(self, poly):          # distance of the robot footprint from the object geometry (axis)
+        if self.cloud:
+            return poly_points(poly, self.line)
         return poly_line(poly, self.line)
 
 
@@ -598,13 +643,29 @@ def interval_time(t, mask):
 def run_metrics(bag, scen, name=None):
     d = read_bag(bag)
     tr = trajectory(d)
-    v = speed(tr)
+    # speed and path length from the ODOMETRY (continuous): the map trajectory jumps at every AMCL correction,
+    # which inflated the path (+50% on 2026-12-11) and hid stops. Distances to the objects stay in the map frame.
+    v = speed(d["ob"])
     res = {"run": name or Path(bag).name}
     res.update(parse_name(res["run"]))
 
     t_goal = d["plans"][0][0] if d["plans"] else tr[0, 0]
+    # goal: from the scenario, else the end of the FIRST global plan (the goal given in rviz). Later plans should
+    # end at the same point; if they do not, the goal was changed during the run (a second Nav2 Goal): flagged.
+    ends = [p[1][-1] for p in d["plans"]]
+    goals = []
+    for e in ends:
+        if not goals or np.linalg.norm(e - goals[-1]) > 0.5:
+            goals.append(e)
+    res["n_goals"] = len(goals)
     goal = np.array(scen["goal"][:2], dtype=float) if scen.get("goal") else \
-        (d["plans"][-1][1][-1] if d["plans"] else tr[-1, 1:3])
+        (goals[0] if goals else tr[-1, 1:3])
+    res["goal_xy"] = f"{goal[0]:.2f} {goal[1]:.2f}"
+    k0 = min(int(np.searchsorted(tr[:, 0], t_goal)), len(tr) - 1) if len(tr) else 0
+    res["start_xy"] = f"{tr[k0, 1]:.2f} {tr[k0, 2]:.2f}" if len(tr) else ""
+    if len(goals) > 1:
+        print(f"  !! {res['run']}: the goal changed during the run ({len(goals)} goals: " +
+              ", ".join(f"({g[0]:.2f}, {g[1]:.2f})" for g in goals) + "); metrics use the first one")
     tol = float(scen.get("goal_tolerance", 0.30))
     dist_goal = np.linalg.norm(tr[:, 1:3] - goal, axis=1)
 
@@ -624,7 +685,8 @@ def run_metrics(bag, scen, name=None):
 
     res["status"] = STATUS.get(final, "-") if final is not None else "-"
     res["duration_s"] = round(t_end - t_goal, 2)
-    res["path_m"] = round(float(np.sum(np.linalg.norm(np.diff(w[:, 1:3], axis=0), axis=1))) if len(w) > 1 else 0.0, 3)
+    wo = d["ob"][win]
+    res["path_m"] = round(float(np.sum(np.linalg.norm(np.diff(wo[:, 1:3], axis=0), axis=1))) if len(wo) > 1 else 0.0, 3)
     res["final_dist_m"] = round(float(dist_goal[win][-1]) if win.any() else float(dist_goal[-1]), 3)
 
     # safety on the executed path
@@ -688,6 +750,14 @@ def run_metrics(bag, scen, name=None):
     else:
         res["dev_mean_m"] = res["dev_max_m"] = ""
 
+    # classic navigation metrics: speed (odometry), cost of the selected trajectory. (No tracking error w.r.t. the
+    # global plan: Nav2 replans from the robot pose during the stops, so it is small by construction, and AMCL jumps
+    # dominate it; the deviation from the FIRST plan, dev_*, is the meaningful one, in S0.)
+    dur = max(t_end - t_goal, 1e-6)
+    res["v_mean_mps"] = round(res["path_m"] / dur, 3)
+    vw = v[win]
+    res["v_max_mps"] = round(float(vw.max()), 3) if len(vw) else ""
+
     # decision level: selected trajectory of every control cycle while the goal was active
     ev = [e for e in d["evals"] if t_goal <= e["t"] <= t_end and e["poses"] is not None and len(e["poses"])]
     res["dec_n"] = len(ev)
@@ -713,6 +783,14 @@ def run_metrics(bag, scen, name=None):
         res["dec_intr_centre"] = round(n_c / len(ev), 4)
     else:
         res["dec_intr_fp"] = res["dec_intr_centre"] = ""
+    # cost of the selected trajectory: total (what DWB minimised) and its GEOMETRIC part (total - semantic term),
+    # the only one comparable between configurations (the geometric planner has no semantic term)
+    cst = np.array([e["cost"] for e in ev if "cost" in e])
+    cgeo = np.array([e["cost"] - e.get("cost_sem", 0.0) for e in ev if "cost" in e])
+    res["cost_mean"] = round(float(cst.mean()), 2) if len(cst) else ""
+    res["cost_std"] = round(float(cst.std(ddof=1)), 2) if len(cst) > 1 else ""
+    res["cost_geo_mean"] = round(float(cgeo.mean()), 2) if len(cgeo) else ""
+    res["cost_geo_std"] = round(float(cgeo.std(ddof=1)), 2) if len(cgeo) > 1 else ""
     if ev and ev[0]["has_sem"]:
         res["dec_sem_active"] = round(sum(e["sem_active"] for e in ev) / len(ev), 4)
         res["dec_changed"] = round(sum(e["changed"] for e in ev) / len(ev), 4)
@@ -728,6 +806,16 @@ def run_metrics(bag, scen, name=None):
         for k in ("decode", "detector", "field", "total", "age"):
             res[f"perc_{k}_ms"] = ""
     res["grid_msgs"] = d["n_grid"]
+    # runs that are not trials of the method: goal aborted at once (TF / sensor timeout, < 2 s of control) or the
+    # robot never moved (goal next to it). Kept in the CSV, left out of `summary` (see --all).
+    if res["dec_n"] < 40:
+        res["valid"] = "no: aborted at start"
+    elif res["n_goals"] > 1 and not scen.get("goal"):
+        res["valid"] = "no: goal changed during the run"
+    elif res["path_m"] < 0.5:
+        res["valid"] = "no: did not move"
+    else:
+        res["valid"] = "yes"
     return res, d, tr, (t_goal, t_end)
 
 
@@ -761,16 +849,19 @@ def map_clearance(mp, w, step=0.05):
 
 
 def parse_name(name):
-    m = re.match(r"^(S\w*?)_(.+)_(\d+)$", name)
+    """S1_asalp_03 -> S1 / asalp / 3;  S1_asalp_11_b (letter added by hand when the number existed) -> rep '11_b'."""
+    m = re.match(r"^(S[A-Za-z0-9]*?)_(.+?)_(\d+)(?:_([a-z]))?$", name)
     if not m:
         return {"scenario": "", "config": "", "rep": ""}
-    return {"scenario": m.group(1), "config": m.group(2), "rep": int(m.group(3))}
+    rep = int(m.group(3)) if m.group(4) is None else f"{m.group(3)}_{m.group(4)}"
+    return {"scenario": m.group(1), "config": m.group(2), "rep": rep}
 
 
-COLS = ["run", "scenario", "config", "rep", "success", "status", "duration_s", "path_m", "final_dist_m",
+COLS = ["run", "scenario", "config", "rep", "valid", "start_xy", "goal_xy", "n_goals", "success", "status", "duration_s", "path_m", "final_dist_m",
         "geo_contact", "geo_min_clear_m", "contact", "intr_fp", "intr_centre", "intr_fp_s", "min_clear_m",
         "clear_cable_m", "clear_person_m", "clear_other_m", "t_close_human_s", "freeze_s",
-        "dev_mean_m", "dev_max_m", "dec_n", "ctrl_hz", "dec_intr_fp", "dec_intr_centre", "dec_sem_active",
+        "dev_mean_m", "dev_max_m", "v_mean_mps", "v_max_mps",
+        "cost_mean", "cost_std", "cost_geo_mean", "cost_geo_std", "dec_n", "ctrl_hz", "dec_intr_fp", "dec_intr_centre", "dec_sem_active",
         "dec_changed", "perc_decode_ms", "perc_detector_ms", "perc_field_ms", "perc_total_ms", "perc_age_ms",
         "grid_msgs"]
 
@@ -801,7 +892,7 @@ def cmd_check(a):
         geometric = "geometric" in Path(a.bag).name
         topics = {c.topic: c for c in r.connections}
         counts = {t: 0 for t in topics}
-        times = {t: [] for t in (T_EVAL, T_GRID, f"{NS}/platform/odom/filtered")}
+        times = {t: [] for t in (T_EVAL, T_GRID, T_CMD, f"{NS}/local_plan", f"{NS}/platform/odom/filtered")}
         for c, t_log, _ in r.messages():
             counts[c.topic] += 1
             if c.topic in times:
@@ -812,13 +903,21 @@ def cmd_check(a):
                 continue
             n = counts.get(t, 0)
             hz = n / dur if dur > 0 else 0
+            note, active = "", ""
+            if t in CONTROLLER_TOPICS and t in times and len(times[t]) > 1:
+                # the controller runs only while a goal is active: rate over its own span, not the whole bag
+                span = times[t][-1] - times[t][0]
+                hz = n / span if span > 0 else 0
+                active = f" active {span:.1f} s"
+                if span < 2.0:
+                    note = "   <- controller ran < 2 s (goal aborted at once?)"
             bad = n == 0 or (rate and hz < rate)
             ok &= not bad
             gap = ""
             if t in times and len(times[t]) > 1:
                 gap = f" max gap {np.max(np.diff(times[t])):.2f} s"
-            print(f"  {'!!' if bad else 'ok'} {t:55s} {n:6d} msgs {hz:6.1f} Hz{gap}"
-                  f"{'   <- MISSING' if n == 0 else ('   <- too slow' if bad else '')}")
+            print(f"  {'!!' if bad else 'ok'} {t:55s} {n:6d} msgs {hz:6.1f} Hz{gap}{active}"
+                  f"{'   <- MISSING' if n == 0 else ('   <- too slow' if bad else '')}{note}")
         extra = sorted(set(topics) - set(EXPECTED))
         if extra:
             print("  other topics:", ", ".join(f"{t} ({counts[t]})" for t in extra))
@@ -841,6 +940,7 @@ def cmd_run(a):
 def cmd_batch(a):
     classes = load_nav_classes(a.nav_classes)
     rows, scen_cache = [], {}
+    excluded = load_excluded(Path(a.trials) / "excluded.yaml")
     for b in sorted(p for p in Path(a.trials).iterdir() if p.is_dir() and (p / "metadata.yaml").exists()):
         info = parse_name(b.name)
         if not info["scenario"] or (a.only and not re.search(a.only, b.name)):
@@ -855,7 +955,10 @@ def cmd_batch(a):
         except Exception as e:                       # one broken bag must not stop the batch
             print(f"  FAILED {b.name}: {e}")
             continue
-        print(f"  {b.name:28s} success {res['success']} contact {res['contact']} path {res['path_m']} m "
+        if b.name in excluded and res["valid"] == "yes":
+            res["valid"] = f"no: {excluded[b.name]}"
+        print(f"  {b.name:28s} {'' if res['valid'] == 'yes' else '[' + res['valid'] + '] '}"
+              f"success {res['success']} contact {res['contact']} path {res['path_m']} m "
               f"duration {res['duration_s']} s min_clear {res['min_clear_m']} freeze {res['freeze_s']} s")
         rows.append(res)
     if rows:
@@ -869,17 +972,77 @@ def cmd_batch(a):
 # objects (S0, false avoidances): it is printed below the table, for the text, not as a column.
 BINARY = [("success", "Success"), ("contact", "Hazard crossed"), ("intr_fp", "Intrusion")]
 CONTINUOUS = [("clear_cable_m", "Clear. cable [m]", 2), ("clear_person_m", "Clear. person [m]", 2),
+              ("dec_intr_fp", "Intr. dec.", 3),
               ("t_close_human_s", "t<0.5m [s]", 1), ("path_m", "Path [m]", 2), ("duration_s", "Duration [s]", 1),
               ("freeze_s", "Freeze [s]", 1)]
 NO_HAZARD_SCENARIOS = ("S0",)          # empty corridor: hazard columns are "-"
+# second table: classic navigation metrics (mean +- std over the runs of each configuration). Cost = total cost of
+# the trajectory selected by DWB; "geo" = without the semantic term, the part comparable across configurations.
+NAV_TABLE = [("path_m", "Path [m]", 2), ("duration_s", "Dur. [s]", 1), ("v_mean_mps", "v mean [m/s]", 3),
+             ("v_max_mps", "v max [m/s]", 3), ("cost_geo_mean", "Cost geo mu", 1),
+             ("cost_geo_std", "Cost geo sigma", 1), ("cost_mean", "Cost mu", 1), ("cost_std", "Cost sigma", 1)]
 
 
 def _vals(rows, k):
     return np.array([float(r[k]) for r in rows if r.get(k) not in ("", None)])
 
 
+def load_excluded(path):
+    """excluded.yaml next to the bags: {run: reason}. Runs left out by hand (e.g. localisation lost)."""
+    if path and Path(path).exists():
+        return {str(k): str(v) for k, v in (yaml.safe_load(open(path)) or {}).items()}
+    return {}
+
+
+PER_RUN = [("success", "Success", "yn"), ("contact", "Hazard crossed", "yn"), ("clear_cable_m", "Clear. cable [m]", 2),
+           ("clear_person_m", "Clear. person [m]", 2), ("dec_intr_fp", "Intr. dec. [%]", "pct"),
+           ("dec_changed", "Sem. changed [%]", "pct"), ("freeze_s", "Freeze [s]", 1), ("path_m", "Path [m]", 2),
+           ("duration_s", "Dur. [s]", 1), ("v_mean_mps", "v mean [m/s]", 3), ("v_max_mps", "v max [m/s]", 3),
+           ("cost_geo_mean", "Cost geo mu", 1), ("cost_geo_std", "Cost geo sigma", 1), ("cost_mean", "Cost mu", 1)]
+
+
+def _fmt(v, how):
+    if v in ("", None):
+        return "-"
+    x = float(v)
+    if how == "yn":
+        return "yes" if x >= 0.5 else "no"
+    if how == "pct":
+        return f"{100 * x:.1f}"
+    return f"{x:.{how}f}"
+
+
+def to_latex(head, rows, caption=""):
+    def esc(t):
+        return (str(t).replace("\\", "\\textbackslash{}").replace("_", "\\_").replace("%", "\\%")
+                .replace("±", "$\\pm$").replace("eps", "$\\epsilon$").replace(" mu", " $\\mu$")
+                .replace(" sigma", " $\\sigma$"))
+    out = ["\\begin{table*}[t]", "\\centering", "\\scriptsize"]
+    if caption:
+        out.append(f"\\caption{{{esc(caption)}}}")
+    out.append("\\begin{tabular}{" + "l" * 2 + "r" * (len(head) - 2) + "}")
+    out.append("\\toprule")
+    out.append(" & ".join(esc(h) for h in head) + " \\\\")
+    out.append("\\midrule")
+    for r in rows:
+        out.append(" & ".join(esc(c) for c in r) + " \\\\")
+    out += ["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""]
+    return "\n".join(out)
+
+
 def cmd_summary(a):
     rows = list(csv.DictReader(open(a.csv)))
+    excluded = load_excluded(a.excluded)
+    for r in rows:
+        if r["run"] in excluded and r.get("valid", "yes") == "yes":
+            r["valid"] = f"no: {excluded[r['run']]}"
+    latex = []
+    if not a.all:
+        skip = [r for r in rows if r.get("valid", "yes") != "yes"]
+        if skip:
+            print("left out (not trials of the method; --all to keep them): " +
+                  ", ".join(f"{r['run']} ({r['valid'][4:]})" for r in skip))
+        rows = [r for r in rows if r.get("valid", "yes") == "yes"]
     groups = {}
     for r in rows:
         groups.setdefault((r["scenario"], r["config"]), []).append(r)
@@ -920,6 +1083,19 @@ def cmd_summary(a):
             line.append(cell)
         out.append(line)
         print(" | ".join(line))
+    # navigation table
+    head2 = ["Scenario", "Configuration", "N"] + [h for _, h, _ in NAV_TABLE]
+    out2 = []
+    print()
+    print(" | ".join(head2))
+    for (s_, c), g in sorted(groups.items()):
+        line = [s_, c, str(len(g))]
+        for k, _, dec in NAV_TABLE:
+            x = _vals(g, k)
+            line.append(f"{x.mean():.{dec}f} ± {x.std(ddof=1) if len(x) > 1 else 0:.{dec}f}" if len(x) else "-")
+        out2.append(line)
+        print(" | ".join(line))
+    print()
     # for the text: deviation from the geometric path in the empty corridor (false avoidances)
     for (s_, c), g in sorted(groups.items()):
         if s_ in NO_HAZARD_SCENARIOS:
@@ -927,6 +1103,21 @@ def cmd_summary(a):
             if len(x):
                 print(f"{s_} {c}: max deviation from the geometric path {x.mean():.2f} ± "
                       f"{x.std(ddof=1) if len(x) > 1 else 0:.2f} m (n={len(x)})")
+    if a.per_run:
+        head3 = ["Run", "Configuration"] + [h for _, h, _ in PER_RUN]
+        out3 = [[r["run"], r["config"]] + [_fmt(r.get(k), how) for k, _, how in PER_RUN]
+                for r in sorted(rows, key=lambda r: (r["scenario"], r["config"] != "geometric", r["run"]))]
+        print(" | ".join(head3))
+        for line in out3:
+            print(" | ".join(line))
+        print()
+        latex.append(to_latex(head3, out3, "Pilot trials, one row per run"))
+    if a.latex:
+        latex.insert(0, to_latex(head, out, "Closed-loop trials: safety (k/n with Fisher exact test, "
+                                             "mean ± std with Mann-Whitney U, against the geometric planner)"))
+        latex.insert(1, to_latex(head2, out2, "Closed-loop trials: navigation metrics (mean ± std)"))
+        Path(a.latex).write_text("\n".join(latex))
+        print(f"-> {a.latex}")
     # runs that were not successful for reasons other than the hazard (to check by hand)
     bad = [r["run"] for r in rows if r.get("geo_contact") == "1"]
     if bad:
@@ -936,7 +1127,12 @@ def cmd_summary(a):
             w = csv.writer(f)
             w.writerow(head)
             w.writerows(out)
-        print(f"-> {a.out}")
+        nav_out = str(Path(a.out).with_name(Path(a.out).stem + "_nav.csv"))
+        with open(nav_out, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(head2)
+            w.writerows(out2)
+        print(f"-> {a.out}, {nav_out}")
 
 
 def cmd_plot(a):
@@ -958,6 +1154,12 @@ def cmd_plot(a):
             ax.imshow(img, cmap="gray", vmin=0, vmax=1, origin="lower",
                       extent=[ox, ox + g.shape[1] * res_m, oy, oy + g.shape[0] * res_m], zorder=0)
             drawn_map = True
+        if a.fixed_amcl and len(d["mo"]):
+            # one map->odom correction (the one at the goal time) for the whole run: the path is the continuous
+            # odometry placed on the map, without the jumps of every AMCL update (drift over a few metres: cm)
+            mo0 = map_to_odom_at(d["mo"], t0)
+            ob = d["ob"]
+            tr = np.array([(t, *compose(mo0, (x, y, th))) for t, x, y, th in ob])
         w = tr[(tr[:, 0] >= t0) & (tr[:, 0] <= t1)]
         cfg = res["config"] or Path(b).name
         lab = cfg if cfg not in labels else None
@@ -969,14 +1171,17 @@ def cmd_plot(a):
         if o.band:
             for p in o.line:
                 ax.add_patch(Circle(p, o.R, color="tab:red", alpha=0.15, lw=0, zorder=1))
-            if len(o.line) > 1:
+            if len(o.line) > 1 and not o.cloud:
                 ln = o.line
                 for j in range(len(ln) - 1):     # band: discs every 0.05 m along the polyline
                     n = max(2, int(np.linalg.norm(ln[j + 1] - ln[j]) / 0.05))
                     for t in np.linspace(0, 1, n):
                         ax.add_patch(Circle(ln[j] + t * (ln[j + 1] - ln[j]), o.R, color="tab:red", alpha=0.03,
                                             lw=0, zorder=1))
-            ax.plot(o.line[:, 0], o.line[:, 1], color="tab:red", lw=2.5, zorder=2)
+            if o.cloud:
+                ax.plot(o.line[:, 0], o.line[:, 1], ".", color="tab:red", ms=3, zorder=2)
+            else:
+                ax.plot(o.line[:, 0], o.line[:, 1], color="tab:red", lw=2.5, zorder=2)
         else:
             ax.add_patch(Circle(o.line[0], o.R, fill=False, ec="tab:red", ls="--", zorder=2))
             ax.add_patch(Circle(o.line[0], o.body, color="tab:red", zorder=2))
@@ -1018,11 +1223,18 @@ def main(argv=None):
     s.add_argument("--only", help="regex on the folder name, e.g. '^S1_'")
     s = sp.add_parser("summary")
     s.add_argument("csv")
+    s.add_argument("--all", action="store_true", help="also the runs marked valid = no")
+    s.add_argument("--excluded", help="excluded.yaml {run: reason}: runs left out by hand (also read by batch "
+                                      "from the trials folder)")
+    s.add_argument("--per-run", action="store_true", help="also a table with one row per run")
+    s.add_argument("--latex", help="write the tables as LaTeX (booktabs) to this file")
     s.add_argument("--out")
     s = sp.add_parser("plot")
     s.add_argument("bags", nargs="+")
     s.add_argument("--scenario", required=True)
     s.add_argument("--out", required=True)
+    s.add_argument("--fixed-amcl", action="store_true",
+                   help="draw the odometry with ONE map->odom correction (no AMCL jumps): for the paper figure")
     a = p.parse_args(argv)
     global BACKEND
     BACKEND = a.backend

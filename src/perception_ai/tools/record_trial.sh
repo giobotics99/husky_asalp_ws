@@ -9,6 +9,7 @@
 #  * debug image name fixed (/perception/segmented_image/compressed) + front RGB (compressed, ~5 Hz, ~0.5 MB/s):
 #    the video of the run, needed for the figures and to check detections afterwards;
 #  * clicked_point (object positions clicked in rviz) and the map (transient_local, recorded once).
+# 2026-12-11: + /perception/semantic_grid_viz (OccupancyGrid copy of the field, ~60 KB/s): rviz can show it on replay.
 set -e
 S=${1:?scenario S0|S1|S2|S3}; C=${2:?config geometric|closed|asalp|asalp_nomem}; N=${3:?run number}
 OUT=${TRIALS:-$HOME/asalp/trials}/${S}_${C}_${N}
@@ -21,5 +22,5 @@ ros2 bag record -s mcap --include-hidden-topics -o "$OUT" \
   $NS/cmd_vel $NS/platform/cmd_vel \
   $NS/plan $NS/local_plan $NS/evaluation $NS/local_costmap/costmap \
   $NS/navigate_to_pose/_action/status $NS/goal_pose $NS/clicked_point \
-  /perception/semantic_grid /perception/timing /perception/segmented_image/compressed \
+  /perception/semantic_grid /perception/semantic_grid_viz /perception/timing /perception/segmented_image/compressed \
   $NS/oak_d_pro_w_front/image_color/compressed

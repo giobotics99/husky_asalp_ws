@@ -78,7 +78,9 @@ controller_server:
       linear_granularity: 0.05
       angular_granularity: 0.025
 
-      transform_tolerance: 0.5
+      # 2026-12-11: 0.5 -> 1.0 s. A goal aborted at once with 'Transform data too old when converting from odom
+      # to map' (map->odom of AMCL 0.51 s old on the loaded robot); same value as the two costmaps.
+      transform_tolerance: 1.0
 
       xy_goal_tolerance: 0.25
       trans_stopped_velocity: 0.05
